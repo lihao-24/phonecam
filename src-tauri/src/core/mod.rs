@@ -3,4 +3,8 @@ pub mod audio_engine;
 pub mod config;
 pub mod device;
 pub mod dsp;
+pub mod obs_files;
+pub mod obs_sink;
+pub mod obs_ws;
 pub mod tools;
+pub mod video_engine;
