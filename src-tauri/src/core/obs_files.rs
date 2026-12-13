@@ -89,6 +89,9 @@ pub fn prepare(
         m.root == root && m.profile_name == NAME && m.scene_collection_name == NAME,
         CONFLICT
     );
+    for entry in [&path, &profile, profile.parent().unwrap()] {
+        ensure!(!entry.is_symlink(), CONFLICT);
+    }
     if path.try_exists()? {
         ensure!(owned(&m, &read_json(&path).context(CONFLICT)?), CONFLICT);
     }
@@ -203,10 +206,20 @@ mod tests {
         };
         let create = || prepare(r, r, &t, 1920, 1080, 30);
         let m = create().unwrap();
-        assert_eq!(create().unwrap().scene_uuid, m.scene_uuid);
+        let second = create().unwrap();
+        assert_eq!(second.scene_uuid, m.scene_uuid);
+        assert_eq!(second.source_uuid, m.source_uuid);
         let path = r.join("basic/scenes/PhoneCam.json");
         let mut v = read_json(&path).unwrap();
         assert!(route(&v));
+        let mut extra = v.clone();
+        extra["sources"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"display_capture"}));
+        write_json(&path, &extra).unwrap();
+        assert!(create().is_err());
+        assert_eq!(read_json(&path).unwrap(), extra);
         v["virtual-camera"]["type2"] = json!(2);
         assert!(!route(&v));
         assert!(!t.matches(&json!("screen_capture"), &json!({"type":1,"window":8})));

@@ -18,7 +18,7 @@ fn locate(pid: u32, _title: &str) -> Option<Target> {
     use core_graphics::window::*;
     type Dict = CFDictionary<CFString, CFType>;
     fn num(d: &Dict, k: &str) -> Option<i64> {
-        d.find(&CFString::new(k))?.downcast::<CFNumber>()?.to_i64()
+        d.find(CFString::new(k))?.downcast::<CFNumber>()?.to_i64()
     }
     // WindowServer supplies the owner, number and bounds even when the title is private.
     let windows = copy_window_info(
@@ -32,7 +32,7 @@ fn locate(pid: u32, _title: &str) -> Option<Target> {
             continue;
         }
         let bb = d
-            .find(&CFString::new("kCGWindowBounds"))?
+            .find(CFString::new("kCGWindowBounds"))?
             .downcast::<CFDictionary>()?;
         let b = unsafe { Dict::wrap_under_get_rule(bb.as_concrete_TypeRef()) };
         if num(&b, "Width")? >= 100 && num(&b, "Height")? >= 100 {
@@ -101,6 +101,23 @@ pub struct VideoEngine {
 }
 impl VideoEngine {
     pub fn start(dir: &Path, c: &Config, id: &str, check: &dyn Fn() -> Result<()>) -> Result<Self> {
+        ensure!(!super::obs_sink::running()?, "OBS_EXTERNAL_RUNNING");
+        let (mut v, target, title) = Self::capture(c, id, check)?;
+        v.obs = Some(ObsVirtualCamSink::start(dir, c, &target, &|| {
+            check()?;
+            ensure!(
+                locate(v.child.id(), &title).is_some_and(|t| t.settings == target.settings),
+                "捕获窗口丢失"
+            );
+            Ok(())
+        })?);
+        Ok(v)
+    }
+    fn capture(
+        c: &Config,
+        id: &str,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(Self, Target, String)> {
         let tool = tools::Scrcpy::discover()?;
         let title = format!("PhoneCam-Capture-{id}");
         let (w, h) = c.output_size.split_once('x').unwrap();
@@ -142,15 +159,7 @@ impl VideoEngine {
                 "相机采集失败，请检查镜头、编码和分辨率"
             );
             if let Some(target) = locate(v.child.id(), &title) {
-                v.obs = Some(ObsVirtualCamSink::start(dir, c, &target, &|| {
-                    check()?;
-                    ensure!(
-                        locate(v.child.id(), &title).is_some_and(|t| t.settings == target.settings),
-                        "捕获窗口丢失"
-                    );
-                    Ok(())
-                })?);
-                return Ok(v);
+                return Ok((v, target, title));
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -168,4 +177,16 @@ impl Drop for VideoEngine {
         }
         tools::terminate(&mut self.child)
     }
+}
+#[test]
+#[ignore = "opens a visible camera preview on an authorized Android device"]
+fn phone_camera() {
+    let cfg = Config {
+        serial: std::env::var("PHONECAM_TEST_SERIAL").unwrap(),
+        ..Config::default()
+    };
+    let (mut v, t, _) = VideoEngine::capture(&cfg, "windowtest", &|| Ok(())).unwrap();
+    thread::sleep(Duration::from_millis(750));
+    assert!(v.child.try_wait().unwrap().is_none());
+    println!("visible {} target found", t.kind);
 }

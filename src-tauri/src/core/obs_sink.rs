@@ -146,7 +146,14 @@ impl VideoSink for ObsVirtualCamSink {
         }
         if self.healthy() {
             let id = self.child.id().to_string();
-            #[cfg(target_os="macos")]let _=tools::run(tools::command("/usr/bin/osascript").args(["-l","JavaScript","-e",&format!("ObjC.import('AppKit'); $.NSRunningApplication.runningApplicationWithProcessIdentifier({id}).terminate")]),3);
+            #[cfg(target_os = "macos")]
+            {
+                let script=format!("ObjC.import('AppKit'); $.NSRunningApplication.runningApplicationWithProcessIdentifier({id}).terminate");
+                let _ = tools::run(
+                    tools::command("/usr/bin/osascript").args(["-l", "JavaScript", "-e", &script]),
+                    3,
+                );
+            }
             #[cfg(windows)]
             let _ = tools::run(tools::command("taskkill.exe").args(["/PID", &id]), 3);
             if self

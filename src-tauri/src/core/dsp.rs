@@ -198,11 +198,9 @@ mod tests {
                 [[1. / 32768., 2. / 32768.], [3. / 32768., 4. / 32768.]]
             );
             d.feed(&[1, 2, 3], |_| panic!());
-            drop_tail(d);
-            let mut new = Decoder::default();
-            new.feed(&bytes[..4], |f| assert_eq!(f, out[0]));
+            d = Decoder::default();
+            d.feed(&bytes[..4], |f| assert_eq!(f, out[0]));
         }
-        fn drop_tail(_: Decoder) {}
     }
     #[test]
     fn mute_unsigned_and_no_replay() {

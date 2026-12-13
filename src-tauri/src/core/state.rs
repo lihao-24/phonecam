@@ -154,7 +154,7 @@ impl SessionManager {
     fn update(&self, g: u64, change: impl FnOnce(&mut Snapshot)) {
         let snap = {
             let mut s = self.inner.lock().unwrap();
-            if s.generation != g {
+            if s.generation != g || self.exiting.load(SeqCst) {
                 return;
             }
             change(&mut s.snap);
@@ -371,7 +371,11 @@ impl SessionManager {
         ctl: Arc<Controls>,
         id: String,
     ) -> Result<Session> {
-        let check = || self.check(g);
+        let check = || {
+            self.check(g)?;
+            ensure!(!ctl.failed.load(Relaxed), "音频已断开");
+            Ok(())
+        };
         let mut session = Session {
             g,
             audio: None,

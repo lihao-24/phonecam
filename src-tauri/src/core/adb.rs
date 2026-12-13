@@ -71,10 +71,9 @@ pub fn recover(dir: &Path, online: &[String]) {
             if f.path().extension().is_none_or(|x| x != "json") {
                 continue;
             }
-            if let Ok(l) = fs::read(f.path())
+            if let Some(l) = fs::read(f.path())
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Lease>(&b).ok())
-                .ok_or(())
             {
                 if online.contains(&l.serial) {
                     let _ = l.cleanup(dir);
