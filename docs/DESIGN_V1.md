@@ -1,183 +1,210 @@
-# PhoneCam v1 技术架构与实施设计方案
+# PhoneCam v1 技术架构与实施设计方案（v1.1 评审修订版）
 
 > **项目路径**：`/Users/hao/Desktop/code/phonecam`  
 > **技术栈**：Tauri v2（Rust 后端 + React / TypeScript / Tailwind CSS 前端）  
-> **目标平台**：macOS（Apple Silicon 优先，本地真机验收）+ Windows 10/11（标准跨平台代码与构建脚本/CI，供游戏机使用）  
-> **阶段目标（v1）**：优先把所有核心功能扎实做通、做稳；UI 以清晰实用、结构干净为主，视觉深度打磨放到后续阶段。
+> **目标平台**：macOS（Apple Silicon 优先，本地真机完整验收）+ Windows 10/11（完整跨平台代码、构建脚本与 CI，实机项按清单验收）  
+> **阶段目标（v1）**：优先把所有核心功能与安全/稳定性边界做扎实；UI 以清晰实用为主，视觉精修放到后续阶段。
 
 ---
 
-## 1. 产品定位与范围边界
+## 1. 产品定位与 v1 范围边界
 
 ### 1.1 核心定位
-将闲置 Android 手机（Android 12+，如小米 12 Pro，甚至屏幕已损坏/漏液的机器）改造为 **跨平台（macOS + Windows）低延迟 4K 摄像头 + 通话降噪无线麦克风 + 坏屏遥控终端**，通过单一图形化桌面 App 统一控制。
-
-核心卖点：
-- **手机端零 App**：完全基于 `adb` + `scrcpy` / `scrcpy-server`，即使手机屏幕彻底黑屏、触控失灵也能持续工作。
-- **免费、无水印、真 4K 超采样**：H.265（HEVC）20Mbps 硬件编码 + 1080p 点对点捕获，端到端视频延迟 < 50ms。
-- **不改系统默认扬声器即可无线开麦**：纯 Rust 音频引擎直连手机麦克风 PCM 流，定向写入虚拟声卡，打游戏戴耳机听脚步声与开麦完全不冲突。
-- **双端无线无缝切换**：同局域网 Wi-Fi（`adb tcpip 5555`）下，Mac 停止后 Windows 一键接管同一台手机，无需拔插线或挪动支架。
+将闲置 Android 手机（Android 12+，如小米 12 Pro，即便屏幕漏液/黑屏）改造为 **跨平台（macOS + Windows）低延迟高清摄像头 + 通话降噪无线麦克风 + 坏屏遥控终端**，由单一桌面图形化 App 统一管理。
 
 ### 1.2 v1 明确包含（In Scope）
-1. **设备发现与连接管理**：自动发现 USB / 已记忆 Wi-Fi 设备；实时展示型号、连接方式、电量、温度、支持镜头列表；一键激活无线调试并持久化 IP。
-2. **三大核心运行模式（互斥状态机）**：
-   - **游戏纯开麦（Mic Only）**：仅启动原生音频引擎（不拉视频、不启动 OBS），极低 CPU/GPU 占用，延迟 < 30ms。
-   - **超清摄像头（Video Only）**：启动低延迟视频采集 + 自动联动虚拟摄像头。
-   - **音视频全开（Cam + Mic）**：摄像头与降噪麦克风同时运行，独立通道互不阻塞。
-3. **辅助工具**：一键 **坏屏遥控**（打开可交互 `scrcpy` 投屏控制窗口）。
-4. **参数配置与持久化**：镜头选择、分辨率（4K/1080p/720p）、编码（H.265/H.264）、码率、旋转/镜像、变焦、音频源（通话降噪/原声）、麦克风输出目标设备、软件静音/增益/噪声门限。
-5. **环境体检与引导**：自动检测 `adb`、`scrcpy`、`scrcpy-server`、虚拟声卡（macOS `BlackHole 2ch` / Windows `VB-Cable`）、OBS Studio 及 macOS 权限状态（屏幕录制 / 相机扩展），提供清晰状态和一键修复引导。
-6. **系统托盘与完整生命周期清理**：关闭主窗口默认最小化到系统托盘；支持托盘快捷切换模式、静音、停止、退出；退出时 100% 清理子进程与端口转发。
+1. **设备发现与手动连接管理**：
+   - 展示 USB 与已记忆 Wi-Fi 设备（型号、Android 版本、连接方式、电量、温度、支持镜头列表）；
+   - 用户手动点击「启用无线模式」（通过 USB 执行 `adb tcpip 5555` 并记忆 IP）或手动输入 IP 连接，**不做未经确认的后台自动无线抢占接管**。
+2. **三大核心模式（单一互斥状态机）**：
+   - **游戏纯开麦（`MicOnly`）**：仅启动原生 Rust 音频引擎（不开视频、不启动 OBS），不改动系统默认扬声器。
+   - **超清摄像头（`VideoOnly`）**：启动无边框 `scrcpy` 采集窗口 + OBS 虚拟摄像头安全联动。
+   - **音视频全开（`Both`）**：先起音频再起视频（串行启动、独立 `scid`），任一路失败默认全停回滚（Fail-Closed）。
+3. **辅助工具**：一键 **坏屏遥控**（独立交互式 `scrcpy --no-audio` 投屏控制窗口）。
+4. **清晰分离的音视频参数配置与持久化**：
+   - 视频参数显式拆分为 **手机端采集分辨率（`capture_size`：4K 3840×2160 / 1080p / 720p）** 与 **输出/捕获窗口分辨率（`output_size`：1080p 1920×1080 / 720p）**；另含镜头 ID、帧率、编码（H.265/H.264）、码率、旋转/镜像、变焦。
+   - 音频参数含音频源（`mic-voice-communication` 通话降噪 / `mic` 原声）、目标虚拟声卡设备、软件静音、增益（0.0x–3.0x）、噪声门限（dB）。
+5. **环境体检与清晰指引**：检测固定配套工具链、虚拟声卡、OBS 状态及平台权限边界（给出准确状态与手动安装/授权引导，v1 不做自动静默下载安装驱动）。
+6. **系统托盘、单实例保护与零残留清理**：托盘与 UI 共用同一 `SessionManager` 状态机；单实例防多开；退出时回收全部子进程与转发端口。
 
-### 1.3 v1 明确不包含（Out of Scope）
-- 不自研 macOS CoreMediaIO Camera Extension（需 Apple Developer $99/年付费签名证书），v1 统一抽象 `VideoSink` trait 并先实现 `ObsVirtualCamSink`。
-- 不自研 Windows DirectShow/MediaFoundation 虚拟摄像头驱动（预留 `VideoSink` 扩展点给 v2）。
-- 不支持 iOS 设备、不做公网远程穿透、不做美颜/虚拟背景特效。
-- v1 不追求重度视觉动效和复杂多套皮肤，聚焦功能完整、状态反馈清晰、操作顺手。
+### 1.3 v1 明确不包含 / 延后项（Out of Scope）
+- 延后全版本 `scrcpy` 兼容：v1 锁定要求配套 **`scrcpy 5.1`**（及其同源 `scrcpy-server`），低版本/不匹配版本在体检中明确提示升级。
+- 延后一键自动安装驱动/自动修复工具链：v1 仅提供准确体检与复制命令/打开说明。
+- 延后自研 macOS CoreMediaIO 相机扩展（需 Apple $99/年开发者证书）及 Windows 无 OBS 虚拟摄像头驱动（预留 `VideoSink` trait 给 v2）。
+- 延后 iOS 支持、美颜/背景虚化与重度 UI 视觉打磨。
 
 ---
 
-## 2. 总体架构设计
+## 2. 总体架构与状态机设计
 
 ```text
-+-----------------------------------------------------------------------+
-|                     Frontend (React + TS + Tailwind)                  |
-|  - 设备栏 / 电量温度 / 一键切换 Wi-Fi                                    |
-|  - 三模式主控 (游戏纯开麦 / 超清摄像头 / 音视频全开) + 坏屏遥控            |
-|  - 实时音量电平条 / 一键静音 / 增益 / 噪声门限 / 视频参数面板              |
-|  - 环境体检向导 (依赖 + 权限绿黄红状态)                                   |
-+--------------------------+-----------------------------+--------------+
-                           | Tauri IPC Commands          ^ Tauri Events
-                           v                             | (state/level/log)
-+-----------------------------------------------------------------------+
-|                       Backend (Rust / Tauri v2)                       |
-|                                                                       |
-|  [SessionManager]  状态机: Idle -> Starting -> Running -> Stopping    |
-|     |                         |                        |              |
-|     v                         v                        v              |
-|  [DeviceManager]        [AudioEngine]            [VideoEngine]        |
-|  - ADB CLI 封装         - 推送 scrcpy-server     - 启动无边框 scrcpy   |
-|  - 强制 ADB_LIBUSB=1    - adb forward 动态端口   - 独立预览/捕获窗     |
-|  - USB/Wi-Fi 自动发现   - TcpStream 读 48kHz PCM - 抽象 VideoSink:    |
-|  - 电量/温度/镜头查询   - DSP: Gain/Mute/Gate/RMS  ObsVirtualCamSink  |
-|  - 一键 tcpip 5555      - ringbuf 漂移水位控制     * macOS: CGWindowID|
-|                         - cpal 定向写虚拟声卡      * Win: WGC 窗口匹配 |
-|                                                                       |
-|  [EnvChecker]           [ConfigStore]            [TrayController]     |
-|  - 工具链/驱动/权限体检  - JSON 持久化配置        - 托盘菜单与热切      |
-+-----------------------------------------------------------------------+
++------------------------------------------------------------------------+
+|                     Frontend (React + TS + Tailwind)                   |
+|  - 设备栏 (USB / 手动 Wi-Fi / 电量温度)                                  |
+|  - 三模式主控 (MicOnly / VideoOnly / Both) + 坏屏遥控 + 停止             |
+|  - 音频面板 (输出设备 / 实时电平条 / 瞬时静音 / 增益 / 噪声门限)           |
+|  - 视频面板 (镜头 / 采集分辨率 vs 输出分辨率 / 编码码率 / 旋转 / 变焦)    |
+|  - 环境体检弹窗 + 可折叠日志抽屉                                         |
++----------------------------+--------------------------------+----------+
+                             | Tauri IPC Commands             ^ Events
+                             v                                | (state/level/log)
++------------------------------------------------------------------------+
+|                       Backend (Rust / Tauri v2)                        |
+|  Plugin order: tauri-plugin-single-instance FIRST                      |
+|                                                                        |
+|  [SessionManager]  <--- IPC 与系统托盘共用唯一状态机与互斥锁             |
+|    - 单调递增 generation (u64) + 唯一 session_id (String) + revision    |
+|    - 任意阶段检查 generation 取消；失败分步回滚；Both 任一失败默认全停   |
+|     |                          |                           |           |
+|     v                          v                           v           |
+|  [DeviceManager]         [AudioEngine]              [VideoEngine]      |
+|  - ADB CLI (macOS强制    - 独立 JAR + 31位 scid     - scrcpy --no-audio|
+|    ADB_LIBUSB=1)         - adb forward tcp:0        - 唯一窗口标题      |
+|  - 轮询绝不 kill-server  - dummy=0x00 + 4B 0x00726177 - VideoSink trait|
+|  - 手动 tcpip 5555       - 4B PCM 帧尾数对齐        - ObsVirtualCamSink|
+|  - 镜头与电量/温度查询   - 连续状态重采样 + 水位微调    * 禁盲启虚拟相机 |
+|                          - cpal 消费端瞬时静音         * obs-websocket  |
+|                          - 优雅停机 + scid核实回收       核验后再开播    |
++------------------------------------------------------------------------+
 ```
+
+### 2.1 单一状态机与代号取消机制（`core/state.rs`）
+- **唯一入口**：前端 IPC（`start_session` / `stop_session` / `set_audio_controls`）与系统托盘菜单全部路由到同一个 `SessionManager`，由 `tokio::sync::Mutex` 串行化状态迁移。
+- **代号与版本**：
+  - `session_id`: 每次启动生成的短唯一标识（如 `pc_7a3f1c02`），用于日志追踪、窗口唯一标题、远端 JAR 隔离。
+  - `generation: u64`: 每次 `start_session` 或 `stop_session` 单调递增；异步启动的每一步（push JAR、forward、TCP 握手、启动 scrcpy、查窗口句柄、启动 OBS、websocket 核验）之前都检查 `current_gen == my_gen`，一旦过期立刻中止并执行已创建资源的逆序回滚。
+  - `revision: u64`: 每次 `SessionSnapshot` 变化时递增，前端按 `revision` 丢弃乱序旧事件。
+- **分路状态与原子语义**：
+  - `SessionSnapshot` 独立报告 `phase`（`Idle | Starting | Running | Stopping | Error`）、`mode`、`session_id`、`revision`、`video_state`（`Inactive | Starting | Running | ManualActionRequired | Error`）、`audio_state`（`Inactive | Starting | Running | Error`）、`error_code`、`error_message`。
+  - **`Both` 模式策略**：先启动 `AudioEngine`，成功后再启动 `VideoEngine`（串行避免并发竞争 ADB）；若启动阶段或运行期间任一路发生致命失败，默认执行**全停回滚**并返回清晰错误码（避免半残状态误导用户以为开着麦或开着摄像头）。
 
 ---
 
-## 3. 核心模块工程细节
+## 3. 核心模块工程细节（v1.1 修订定稿）
 
-### 3.1 工具链解析与版本匹配（`core/tools.rs`）
-- 需定位三个外部依赖：`adb`、`scrcpy`、`scrcpy-server`（以及可选的 OBS 可执行文件）。
-- **查找顺序**：
-  1. 用户自定义路径（配置覆盖）；
-  2. 应用资源目录（未来打包随附绿色二进制时无缝接管）；
-  3. 系统标准安装路径 + `PATH`（macOS 显式补充 `/opt/homebrew/bin:/usr/local/bin`；Windows 补充常见安装目录及 `winget`/本地 `bin/`）。
-- **`scrcpy-server` 路径与版本号动态解析**：
-  - 通过 `scrcpy --version` 解析主版本号（如 `5.1`、`3.3.1`），绝不写死版本号；
-  - `scrcpy-server` 按以下顺序发现：环境变量 `SCRCPY_SERVER_PATH` → 与 `scrcpy` 同目录（Windows 绿色包标准布局）→ `scrcpy` 真实路径（resolve symlink）对应的 `../share/scrcpy/scrcpy-server`（Homebrew 标准布局）。
+### 3.1 工具链发现与版本锁定（`core/tools.rs`）
+- 定位 `adb`、`scrcpy`、`scrcpy-server`、OBS 可执行文件（macOS 显式补充 `/opt/homebrew/bin:/usr/local/bin`；Windows 补充应用同级 `bin/`、`Program Files` 等路径）。
+- **版本强校验**：
+  - 运行 `scrcpy --version` 提取完整版本字符串（如 `5.1`），v1 强制校验主次版本为 **`5.1`**（或与 `scrcpy-server` 完整版本严格一致），避免向 `com.genymobile.scrcpy.Server` 传错版本串。
+  - `scrcpy-server` 必须与 `scrcpy` 同源配套（按 `SCRCPY_SERVER_PATH` → `scrcpy` 同目录 → `realpath(scrcpy)/../share/scrcpy/scrcpy-server` 顺序解析并验证文件存在）。
+- **Windows 控制台隐藏边界**：
+  - `CREATE_NO_WINDOW`（`0x08000000`）**仅用于无 GUI 控制台子进程**（`adb`、版本探测、`scrcpy --list-cameras`）；
+  - **绝不对带可视捕获窗口的 `scrcpy` 或 `OBS` 进程设置 `CREATE_NO_WINDOW` 以外破坏窗口可见性的标志**（注意：`CREATE_NO_WINDOW` 仅抑制 console 宿主窗口，不会隐藏 SDL GUI 窗口；实际实现中对无控制台需求的 `adb` 设 `CREATE_NO_WINDOW`，对 GUI `scrcpy` 在 Windows 下确认窗口正常可见且不弹出黑框 CMD）。
 
 ### 3.2 ADB 与设备管理（`core/adb.rs`, `core/device.rs`）
-- **macOS 26 兼容性强制保障**：
-  - 在 macOS 上所有调用 `adb` 或 `scrcpy` 的子进程统一设置 `ADB_LIBUSB=1`（已实测证实：macOS 26 默认 IOKit 后端在 USB Hub 场景下会丢失设备，`ADB_LIBUSB=1` 稳定）。
-  - **严格禁止后台轮询执行 `adb kill-server`**（防止误杀正在推流的会话）；仅在 `SessionManager == Idle` 且用户主动点「重置 ADB」或明确检测到 daemon 假死时才重启。
-- **设备发现与 Wi-Fi 记忆**：
-  - 每 3 秒后台刷新设备列表（当存在活跃推流时降低到每 8 秒查一次电量/温度，避免频繁 `adb shell` 干扰）。
-  - 当检测到 USB 在线设备时，可一键点击「启用无线模式」：读取 `wlan0` IPv4 → 执行 `adb -s <usb> tcpip 5555` → `adb connect <ip>:5555` → 将 `serial -> ip` 持久化到本地配置。
-  - 下次启动即使未插 USB，也会自动尝试 `adb connect <last_ip>:5555`（带 2s 短超时，不阻塞 UI）。
-- **摄像头能力探测**：
-  - 缓存 `scrcpy -s <serial> --list-cameras` 输出，解析 `camera-id`、朝向（`back`/`front`）、最高分辨率与支持变焦范围，驱动前端镜头下拉框与变焦滑块边界。
+- **macOS 强制 `ADB_LIBUSB=1`**：所有 `adb` / `scrcpy` 子进程在 macOS 上统一注入 `ADB_LIBUSB=1`。
+- **绝不后台误杀 `adb server`**：设备轮询与状态读取为纯只读操作，永不调用 `adb kill-server`；仅暴露显式 `reset_adb_server()` 命令且仅在 `SessionManager == Idle` 时允许执行。
+- **不主动自动无线抢占**：持久化保存 `usb_serial -> last_wifi_ip`，前端列表展示已记忆 Wi-Fi 设备条目，由用户点击连接或点击「开启无线调试（`adb tcpip 5555`）」，不擅自替用户切换连接通道。
+- **离线待回收队列**：维护 `pending_cleanup`（记录因设备突然拔线未能清理的 `(serial, forward_port, remote_jar_path, remote_pid, scid)`），设备重新上线时优先回收。
 
-### 3.3 原生 Rust 音频引擎（`core/audio_engine.rs`）——核心亮点
-> 已在小米 12 Pro（Android 13）真机实测验证：`scrcpy-server` 原生支持 `video=false audio_source=mic-voice-communication audio_codec=raw control=false tunnel_forward=true raw_stream=true`，通过 `adb forward` TCP 吐出纯净 48kHz / 2ch / 16-bit LE PCM（实测约 150–192 KB/s，低延迟稳定）。
+### 3.3 原生 Rust 音频引擎（`core/audio_engine.rs`）
+> 已在小米 12 Pro（Android 13）+ `scrcpy 5.1` 真机实测验证全部握手字节流：
+> `send_dummy_byte=true send_device_meta=false send_frame_meta=false send_stream_meta=true` → 首字节 `0x00`（dummy），紧接 4 字节大端 **`0x00726177`**（`raw` codec 确认），随后持续输出 48kHz / 2ch / S16LE PCM。
 
-#### 音频管线设计
-1. **启动手机端音频服务**：
-   - 生成随机 8 位十六进制 `scid`（例如 `7a3f1c02`）与本地空闲 TCP 端口（`TcpListener::bind("127.0.0.1:0")` 获取后释放，或指定端口段重试）。
-   - `adb -s <serial> push <scrcpy-server> /data/local/tmp/phonecam-server.jar`（可通过比较文件大小跳过重复推送，启动更快）。
-   - `adb -s <serial> forward tcp:<port> localabstract:scrcpy_<scid>`。
-   - 启动子进程：`adb -s <serial> shell CLASSPATH=/data/local/tmp/phonecam-server.jar app_process / com.genymobile.scrcpy.Server <version> scid=<scid> video=false audio_source=<source> audio_codec=raw control=false tunnel_forward=true raw_stream=true cleanup=false`。
-   - 轮询 `TcpStream::connect("127.0.0.1:<port>")`（最多等待 4s，每 100ms 重试，直到首包到达）。
-2. **输出设备定向打开（`cpal`）**：
-   - 通过 `cpal::default_host().output_devices()` 枚举全部音频输出设备；
-   - 默认自动选择规则：
-     - macOS：名称包含 `BlackHole`（优先 `BlackHole 2ch`）
-     - Windows：名称包含 `CABLE Input`（VB-Audio Virtual Cable）
-   - **完全不修改操作系统默认输出设备**，用户耳机/音箱照常播放游戏与会议声音。
-   - **采样率与声道适配**：
-     - 优先向 `cpal` 请求 `48000 Hz, 2 channels`（匹配 `scrcpy-server` 输出）；
-     - 若目标虚拟声卡当前被固定在非 48kHz（如 44.1kHz）或单声道，使用轻量线性重采样器 + 声道混缩（stereo↔mono）实时转换，确保不报错、不变调。
-3. **实时 DSP 与时钟漂移控制**：
-   - TCP 读线程将 `i16` LE 字节流转为 `f32`（`[-1.0, 1.0]`），支持：
-     - `AtomicBool` 一键静音（Mute）
-     - `AtomicU32` 软件增益（`0.0x ~ 3.0x`，硬限幅 `clamp(-1.0, 1.0)` 防爆音）
-     - 简易平滑噪声门限（Noise Gate：可设阈值 dB，带 10ms attack / 120ms release 包络平滑，减少打游戏键盘敲击底噪）
-     - 实时 RMS 电平计算（每 50ms 通过 Tauri Event `audio-level` 推送给前端）
-   - **Ring Buffer（`ringbuf`）防漂移策略**：
-     - 缓冲区总容量 200ms；目标稳态水位 30ms；
-     - 写入侧若发现积压 > 80ms（因 Android 与 PC 时钟频偏或 Wi-Fi 抖动），主动丢弃最老数据回到 30ms 水位，彻底防止越用延迟越高；
-     - `cpal` 音频回调线程严格 **无锁、无内存分配、无阻塞**，欠载时平滑输出 `0.0` 防咔哒声。
-4. **干净清理**：
-   - 停止时设置取消标志 → 断开 `TcpStream` → 关闭 `cpal::Stream` → kill 本地 `adb shell` 子进程 → 执行 `adb -s <serial> forward --remove tcp:<port>`。
+#### 3.3.1 启动与协议握手（彻底修复 P0 协议风险）
+1. **31 位有符号安全 `scid`**：生成 `scid = rand::random::<u32>() & 0x7FFF_FFFF`（避开 `0`），格式化为 8 位小写十六进制 `%08x`（如 `0123456a`），100% 满足 Java `Integer.parseInt(s, 16)` 有符号 32 位约束。
+2. **独立远端 JAR 路径**：推送至 `/data/local/tmp/phonecam-server-<scid>.jar`（不与用户手动 `scrcpy` 争抢 `/data/local/tmp/scrcpy-server.jar`），并带 `cleanup=false`（由 PhoneCam 自己负责生命周期回收）。
+3. **原子端口分配**：执行 `adb -s <serial> forward tcp:0 localabstract:scrcpy_<scid>`，解析 stdout 返回的真实端口号（零 TOCTOU 竞态）。
+4. **启动远端音频服务并记录精确远端 PID**：
+   - 命令：`adb -s <serial> shell "echo PHONECAM_PID=$$; exec env CLASSPATH=/data/local/tmp/phonecam-server-<scid>.jar app_process / com.genymobile.scrcpy.Server <exact_version> scid=<scid> log_level=info video=false audio_source=<source> audio_codec=raw control=false tunnel_forward=true send_dummy_byte=true send_device_meta=false send_frame_meta=false send_stream_meta=true cleanup=false"`。
+   - 读取第一行提取 `remote_pid`（用于超时强制回收时的精确校验）。
+5. **TCP 握手与失败检测**：
+   - 轮询连接 `127.0.0.1:<port>`（每 100ms 重试，超时 5s）：每次连上先尝试 `read_exact(&mut dummy_1b)`；若立即返回 `EOF`（说明远端 server 尚未 `bind(localabstract)`），关闭并继续重试；读到 1 字节 `0x00` 才算真正连上 `scrcpy-server`。
+   - 紧接 `read_exact(&mut codec_hdr_4b)` 并按大端解析 `u32`：
+     - **`0x00726177`**：确认 `raw` PCM 编码器已就绪；
+     - **`0x00000000` / `0x00000001` 或其他非预期值**：立刻判定音频捕获启动失败（如麦克风被占/拒绝），报错并触发完整回滚，绝不静默播放 0 字节。
 
-### 3.4 视频引擎与 OBS 联动（`core/video_engine.rs`, `core/obs_sink.rs`）
-抽象 `VideoSink` trait，以便 v2 未来扩展 Windows 无 OBS 驱动：
-```rust
-#[async_trait]
-pub trait VideoSink: Send + Sync {
-    async fn start(&mut self, target: CaptureTarget, cfg: &VideoConfig) -> Result<()>;
-    async fn stop(&mut self) -> Result<()>;
-    fn is_running(&self) -> bool;
-}
-```
+#### 3.3.2 PCM 对齐、重采样、时钟漂移与消费端静音
+1. **4 字节帧尾数保留（防止跨包错位爆音）**：
+   - 源格式固定为 `48000 Hz, 2ch, i16 LE`（每立体声帧 4 字节）。
+   - TCP 读线程维护 `carry: [u8; 3]` 与 `carry_len: usize`，将上次未凑齐 4 字节的 0–3 字节尾数拼接到本次读取前部，只消费 `4` 的整数倍字节；任何断连或重建时立刻清空 `carry_len = 0`。
+2. **`cpal` 格式与声道协商**：
+   - 枚举输出设备，支持 `SampleFormat::F32` / `I16` / `U16` 与实际输出声道数（1ch 单声道自动 `(L+R)*0.5` 下混；2ch 直通；>2ch 填充前两声道其余置零）。
+   - 优先请求 `48000 Hz, 2ch`，若虚拟声卡被固定在其他采样率（如 44.1kHz），记录实际 `out_rate`。
+3. **连续状态重采样 + 自适应水位微调（消除时钟漂移）**：
+   - 维护跨回调连续重采样状态（`frac_pos: f64`、`prev_l/prev_r: f32` 线性插值，连续无接缝）。
+   - Ring buffer 总容量 200ms，目标稳态水位 **30ms**（1440 stereo frames）；
+   - **平滑微调**：根据当前缓冲水位偏离 30ms 的程度，对重采样步进率施加 ±0.3% 以内的微小比例调节（人耳完全无感），长期运行 2 小时+ 不积压也不欠载；
+   - **消费端保护**：
+     - 极端积压（网络突发抖动 > 80ms）：在消费端每次限量快进/丢弃少量帧回归 30ms 水位；
+     - 欠载（underrun）：平滑淡出至 `0.0` 并进入短时「重缓冲状态」，待缓冲重新蓄满至 30ms 后平滑淡入恢复，避免高频咔哒爆音；
+     - **瞬时静音（消费端生效）**：`muted: AtomicBool` 在 `cpal` 回调消费端直接生效（输出 `0.0`），确保点击闭麦 0ms 立即生效，不漏播 ringbuf 中残留音频！
+4. **实时电平与 DSP**：
+   - 增益（`gain: AtomicU32`，f32 bits，0.0–3.0x + `clamp(-1.0, 1.0)`）与平滑噪声门限（attack 10ms / release 120ms）在入队或消费前应用；
+   - **仅在主窗口可见时**每 50ms（20Hz）发射 `audio-level` 事件，窗口隐藏到托盘时自动停止推送节省 CPU/IPC。
+5. **物理延迟诚实目标**：
+   - 稳态缓冲 30ms + Android AudioRecord 采集 + 局域网传输 + 声卡输出，**端到端音频延迟目标 < 80ms**（验收阶段实测记录真实延迟）。
 
-#### v1 默认实现：`ObsVirtualCamSink`
-1. **`scrcpy` 捕获窗口启动**：
-   - 始终传 `--no-audio`（音频全权交由 `AudioEngine` 处理，避免双端抢占或串音）；
-   - 参数：`scrcpy -s <serial> --video-source=camera --camera-id=<id> --camera-size=<size> --camera-fps=<fps> --video-codec=<codec> --video-bit-rate=<bitrate> --no-audio --window-title=PhoneCam-Capture --window-borderless --window-width=1920 --window-height=1080 --window-x=0 --window-y=0`（外加可选 `--camera-zoom`、`--capture-orientation`）；
-   - 编码器策略：用户选 `h265` 时传 `--video-codec=h265`（不写死高通专属 encoder 名，由 `scrcpy-server` 自动选当前机型最优硬件 H.265 编码器，兼顾三星/联发科/像素等所有安卓机型！）。
-2. **OBS 配置完全隔离（保护用户原有 OBS 场景！）**：
-   - 绝不覆盖用户现有的其他 Profile 或 Scene Collection，仅读写独立路径：
-     - macOS：`~/Library/Application Support/obs-studio/`
-     - Windows：`%APPDATA%\obs-studio\`
-   - 仅当 `user.ini` 不存在时才初始化 `FirstRun=true`（跳过首次向导）；若用户已有 `user.ini`，**不覆盖用户的默认配置**，仅通过 CLI 参数 `--profile PhoneCam --collection PhoneCam` 显式指定加载我们的专属配置！
-   - 生成/更新独立 Profile `basic/profiles/PhoneCam/basic.ini`（1920x1080@30fps）与独立 Scene `basic/scenes/PhoneCam.json`（`scale_filter: "lanczos"`，`bounds_type: 2`）：
-     - **macOS**：使用 Rust `core-graphics` crate 按 `scrcpy` 子进程 PID 轮询窗口（`kCGWindowLayer == 0`, `Width >= 100`, `Height >= 100`），拿到精确 `CGWindowID` 后写入 `PhoneCam.json` 的 `screen_capture`（`type: 1`）源。
-     - **Windows**：在 `PhoneCam.json` 中写入 `window_capture` 源（`method: 2` 即 Windows Graphics Capture，`window: "PhoneCam-Capture:SDL_app:scrcpy.exe"`，`priority: 0` 按标题优先匹配），无需动态查 HWND 即可稳定抓取无边框窗口。
-3. **OBS 进程管理防竞态**：
-   - 若 PhoneCam 自身管理的 OBS 实例仍在运行，先优雅退出它并等待进程完全结束（避免旧 OBS 退出时覆写磁盘场景），再写 `PhoneCam.json`，最后启动 OBS：
-     `obs --profile PhoneCam --collection PhoneCam --startvirtualcam --disable-updater --disable-missing-files-check [--minimize-to-tray]`。
-   - **重要保护**：如果检测到用户自己正在运行非 PhoneCam 的 OBS（例如正在直播/录屏），不强杀用户的 OBS，而是给出清晰提示。
-
-### 3.5 环境体检模块（`core/env_check.rs`）
-提供统一结构 `EnvReport`，返回每项检查的 `status (ok | warn | missing)`、详情文本与修复指引：
-1. **ADB (`adb`)**：检查可执行路径与版本。
-2. **scrcpy & scrcpy-server**：检查版本（要求 >= 2.2 支持 camera 与 audio）。
-3. **虚拟麦克风驱动**：
-   - macOS：用 `cpal` 检查是否存在名称含 `BlackHole` 的输出设备；缺失时给出 `brew install --cask blackhole-2ch` 提示/按钮。
-   - Windows：用 `cpal` 检查是否存在 `CABLE Input`；缺失时给出 VB-Cable 官方下载指引。
-4. **OBS Studio**：检查 `/Applications/OBS.app`（macOS）或常见安装路径（Windows）。
-5. **macOS 专属权限体检**：
-   - 屏幕录制权限：调用 `CGPreflightScreenCaptureAccess()` 检测；
-   - 相机系统扩展：解析 `systemextensionsctl list` 检查 `com.obsproject.obs-studio.mac-camera-extension` 是否为 `[activated enabled]`。
-
-### 3.6 配置持久化与托盘（`core/config.rs`, `core/tray.rs`）
-- 配置文件保存于 Tauri 标准 `app_config_dir()/config.json`（含设备 Wi-Fi IP 记忆表、视频/音频默认参数、托盘行为、OBS 静默启动开关）。
-- 系统托盘支持：
-  - 实时标题/状态提示（如 `PhoneCam - 运行中 (音视频全开)`）；
-  - 菜单项：打开主界面 / 游戏纯开麦 / 超清摄像头 / 音视频全开 / 一键静音 / 停止全部 / 退出 PhoneCam；
-  - 主窗口点击关闭按钮默认隐藏至托盘（托盘点「退出」才真正退出并释放全部进程）。
+#### 3.3.3 优雅停机与防远端残留占麦
+1. 将 `muted = true` 并停止/销毁 `cpal::Stream`；
+2. 对 `TcpStream` 执行 `shutdown(Shutdown::Both)` 后 drop，等待远端 `scrcpy-server` 收到写错误/EOF **自然退出并释放麦克风**（最多等待 1.5s）；
+3. 若超时未退出，仅在同时核实 `remote_pid` 与 `scid` 的前提下执行精确清理：
+   `adb -s <serial> shell "grep -a 'scid=<scid>' /proc/<remote_pid>/cmdline >/dev/null 2>&1 && kill -TERM <remote_pid>"`（绝不盲目 `pkill`）；
+4. 清理远端临时 JAR `/data/local/tmp/phonecam-server-<scid>.jar`；
+5. 查询 `adb -s <serial> forward --list`，核实 `tcp:<port> localabstract:scrcpy_<scid>` 确实属于本会话后执行 `adb -s <serial> forward --remove tcp:<port>`；若设备已离线则入队 `pending_cleanup` 待重连回收。
 
 ---
 
-## 4. Tauri v2 前后端 IPC 契约
+### 3.4 视频引擎与 OBS 零误播联动（`core/video_engine.rs`, `core/obs_sink.rs`）
 
-### Commands（前端调用后端）
+#### 3.4.1 `scrcpy` 采集窗口启动
+- 视频与音频使用各自独立的 `scid`（`scrcpy` CLI 自身生成独立 `scid`），且视频与坏屏遥控均强制 `--no-audio`。
+- 唯一窗口标题：`PhoneCam-Capture-<session_id>`。
+- 采集与输出清晰分离：
+  - `--camera-size=<capture_size>`（默认 `3840x2160` 4K 超采样，可选 `1920x1080` / `1280x720`）
+  - `--window-width=<output_w> --window-height=<output_h>`（默认 `1920x1080`，可选 `1280x720`）
+  - `--window-borderless --window-x=0 --window-y=0`
+  - 编码：`--video-codec=<h265|h264>` + `--video-bit-rate=<bitrate>`（不硬编码厂商专属 encoder 名，跨安卓机型通用）。
+- 窗口可见性核实：
+  - **macOS**：按 `scrcpy` 子进程 PID 通过 `core-graphics` 轮询定位 `kCGWindowLayer == 0`、`kCGWindowIsOnscreen == true` 且宽高 >= 100 的可见 `CGWindowID`；
+  - **Windows**：通过 Win32 `EnumWindows` + `GetWindowThreadProcessId` 按 `scrcpy` PID 核实可见、非最小化（`!IsIconic`）顶层 `HWND` 与实际标题匹配。
+
+#### 3.4.2 OBS 配置安全隔离与「先核验、后开播」零误播门禁（彻底修复 P0 隐私风险）
+1. **绝不接管或强杀非自有 OBS**：
+   - 启动前检测系统是否存在运行中的 OBS 进程；若存在且非 PhoneCam 当前管理的 PID，**直接拒绝接管并报错 `OBS_EXTERNAL_RUNNING`**（提示用户先关闭自己的 OBS，避免破坏用户直播/录屏）。
+2. **文件所有权标记与原子写入**：
+   - PhoneCam 创建的 `PhoneCam.json` 在顶层写入专属标记 `"phonecam_managed": true`（与专属固定 UUID `11111111-7068-4f6e-8c61-000000000001`）；`basic.ini` 写入 `[PhoneCam] Managed=true`。
+   - 若目标路径已存在同名 `PhoneCam.json` 或 `PhoneCam` Profile 但**无 PhoneCam 标记**，拒绝覆盖并报错 `OBS_CONFLICT_UNMANAGED_PROFILE`！
+   - 仅在确认自有 OBS 进程完全退出后，使用 **写 `.tmp` → `fs::rename` 原子替换** 更新场景和配置。
+3. **平台配置隔离策略**：
+   - **Windows**：若用户配置了便携可写目录的 OBS，优先以 `--portable` 彻底隔离配置；若使用标准安装的 OBS，则与 macOS 一致使用独立 `PhoneCam` Profile/Collection + 退出还原策略。
+   - **macOS（共享 OBS 配置目录）**：
+     - 若 `~/Library/Application Support/obs-studio/user.ini` 已存在，启动前记录用户原本的 `[Basic] Profile / ProfileDir / SceneCollection / SceneCollectionFile`；在 `stop_session` 确认自有 OBS 彻底退出后，将 `user.ini` 中的默认指针**还原为用户原本的配置**（防止永久篡改用户日常 OBS 默认场景）。
+     - 若 `user.ini` 不存在，提示并初始化最小配置（`FirstRun=true`），首次需用户完成 OBS 相机扩展与屏幕录制授权。
+4. **平台专属窗口捕获源参数**：
+   - **macOS (`screen_capture`)**：`type: 1`, `window: <cg_window_id>`, `show_cursor: false`, `show_hidden_windows: true`，`scale_filter: "lanczos"`，`bounds_type: 2`。
+   - **Windows (`window_capture`)**：
+     - 显式设置 **`priority: 1`**（按窗口标题优先匹配，规避 OBS 33 `priority: 0` 类匹配与 `SDL_app` 特判的不确定性）；
+     - `window`: `"PhoneCam-Capture-<session_id>:SDL_app:scrcpy.exe"`（配合按 PID 核实后的真实类名/标题拼接）；
+     - `method: 2`（Windows Graphics Capture）、`client_area: true`、`cursor: false`、`scale_filter: "lanczos"`、`bounds_type: 2`。
+5. **彻底去掉 `--startvirtualcam` 盲启 → 改用经认证的本地 `obs-websocket` 核验后开播**：
+   - 启动 OBS 时**绝不传 `--startvirtualcam`**！
+   - 为 OBS 启用本地认证 `obs-websocket`（仅监听 `127.0.0.1`，读取 OBS 自身的 `plugin_config/obs-websocket/config.json` 中端口与密码，或在首次无人配置时初始化高端口 + 随机强密码并仅绑定 `127.0.0.1`，不覆写用户已有密码）。
+   - OBS 启动后，PhoneCam 通过 `obs-websocket` v5 协议（SHA256 鉴权）连上本机 OBS，**依次严格核验 4 项**：
+     1. `GetSceneCollectionList` → `currentSceneCollectionName == "PhoneCam"`；
+     2. `GetCurrentProgramScene` → `currentProgramSceneName == "PhoneCam"`；
+     3. `GetSceneItemList` → 场景内仅包含预期的 `PhoneCam Camera` 源且 `sceneItemEnabled == true`；
+     4. `GetSceneItemTransform` → 核实 `sourceWidth > 0 && sourceHeight > 0`（**实锤证明抓到了真实画面而非黑屏/缺权限/丢窗口！**）。
+   - **仅当 4 项核验全部通过后**，才调用 `StartVirtualCam`，并调用 `GetVirtualCamStatus` 确认 `outputActive == true`！
+   - **Fail-Closed 降级**：如果用户关闭了 obs-websocket、密码未配或任一项核验失败（含 macOS OBS 尚无屏幕录制权限导致 `sourceWidth == 0`），**绝不自动启动虚拟摄像头**；状态置为 `video_state = ManualActionRequired`，在界面明确提示用户在 OBS 窗口里确认画面正常后手动点击「启动虚拟摄像机」或检查权限！
+
+---
+
+### 3.5 环境体检与权限真实边界（`core/env_check.rs`）
+- 体检项：
+  1. `adb` 路径与版本；
+  2. `scrcpy`（要求 `5.1`）与同源 `scrcpy-server` 存在性；
+  3. 虚拟声卡输出设备（macOS `BlackHole` / Windows `CABLE Input`），由 `cpal` 实际枚举确认；
+  4. OBS Studio 安装路径；
+  5. **macOS 专属权限诚实边界**：
+     - OBS 相机扩展：解析 `systemextensionsctl list` 核实 `com.obsproject.obs-studio.mac-camera-extension` 为 `[activated enabled]`；
+     - **OBS 屏幕录制权限**：明确不误用 `CGPreflightScreenCaptureAccess()`（那只查 PhoneCam 自身而非 OBS！），体检页如实标示为「运行时通过 OBS 源实际画面尺寸自动验证（需在系统设置 → 录屏与系统录音中允许 OBS）」。
+
+---
+
+## 4. Tauri v2 IPC 契约（修订版）
+
+### Commands
 - `check_environment() -> EnvReport`
 - `list_devices() -> Vec<DeviceInfo>`
 - `enable_wifi_mode(usb_serial: String) -> DeviceInfo`
@@ -185,112 +212,36 @@ pub trait VideoSink: Send + Sync {
 - `list_cameras(serial: String) -> Vec<CameraInfo>`
 - `list_audio_output_devices() -> Vec<AudioDeviceInfo>`
 - `get_config() -> AppConfig`
-- `save_config(cfg: AppConfig) -> ()`
+- `save_config(cfg: AppConfig) -> AppConfig`
 - `get_session_state() -> SessionSnapshot`
-- `start_session(mode: RunMode, serial: String) -> SessionSnapshot`（`RunMode = MicOnly | VideoOnly | Both`）
+- `start_session(mode: RunMode, serial: String) -> SessionSnapshot`
 - `stop_session() -> SessionSnapshot`
 - `set_audio_controls(muted: bool, gain: f32, noise_gate_db: f32) -> ()`
-- `open_screen_control(serial: String) -> ()`（坏屏遥控，独立于音视频会话）
-- `reset_adb_server() -> ()`（仅允许在 `Idle` 时调用）
+- `open_screen_control(serial: String) -> ()`
+- `reset_adb_server() -> ()`（仅 `Idle` 时允许）
+- `set_window_visible(visible: bool) -> ()`（控制 `audio-level` 20Hz 推送开关）
 
-### Events（后端推送前端）
-- `session-state-changed`: `SessionSnapshot`（状态变更、当前模式、错误原因）
-- `devices-updated`: `Vec<DeviceInfo>`（设备插拔、电量、温度更新）
-- `audio-level`: `{ rms_db: f32, peak: f32, gated: bool, buffer_ms: f32 }`（20Hz 实时电平）
-- `app-log`: `{ ts: u64, level: String, message: String }`（运行日志流，便于排障）
-
----
-
-## 5. 目录结构规划
-
-```text
-/Users/hao/Desktop/code/phonecam/
-├── docs/
-│   └── DESIGN_V1.md
-├── package.json
-├── pnpm-lock.yaml
-├── vite.config.ts
-├── tsconfig.json
-├── tailwind.config.ts
-├── index.html
-├── src/                        # React + TS + Tailwind 前端（功能优先、结构清晰）
-│   ├── main.tsx
-│   ├── App.tsx
-│   ├── types/ipc.ts
-│   ├── api/tauri.ts
-│   └── components/
-│       ├── DeviceBar.tsx       # 设备选择 / Wi-Fi 切换 / 电量温度
-│       ├── ModeControls.tsx    # 三大模式按钮 + 坏屏遥控 + 停止
-│       ├── AudioPanel.tsx      # 输出设备选择 / 实时电平条 / 静音 / 增益 / 噪声门限
-│       ├── VideoPanel.tsx      # 镜头 / 分辨率 / 编码 / 码率 / 旋转 / 变焦
-│       ├── EnvCheckModal.tsx   # 环境体检与一键修复指引
-│       └── LogDrawer.tsx       # 可折叠运行日志面板
-├── src-tauri/
-│   ├── Cargo.toml
-│   ├── tauri.conf.json
-│   ├── capabilities/default.json
-│   ├── icons/
-│   └── src/
-│       ├── main.rs
-│       ├── lib.rs
-│       ├── commands.rs
-│       ├── state.rs
-│       └── core/
-│           ├── mod.rs
-│           ├── types.rs
-│           ├── config.rs
-│           ├── tools.rs
-│           ├── adb.rs
-│           ├── device.rs
-│           ├── audio_engine.rs
-│           ├── video_engine.rs
-│           ├── obs_sink.rs
-│           ├── env_check.rs
-│           └── tray.rs
-├── scripts/
-│   └── build-windows.ps1       # Windows 本地一键构建脚本
-└── .github/
-    └── workflows/
-        └── release.yml         # macOS + Windows 双端自动构建 CI
-```
+### Events
+- `session-state-changed`: `SessionSnapshot`（含 `session_id`, `revision`, `phase`, `mode`, `video_state`, `audio_state`, `obs_source_size`, `error_code`, `error_message`）
+- `devices-updated`: `Vec<DeviceInfo>`
+- `audio-level`: `{ rms_db: f32, peak: f32, gated: bool, buffer_ms: f32, underruns: u64 }`（仅主窗口可见时 20Hz 推送）
+- `app-log`: `{ ts: u64, level: String, message: String }`
 
 ---
 
-## 6. 分阶段实施与验证计划
+## 5. 插件注册与跨平台验收清单
 
-### Milestone 1：工程骨架 + 设备与体检模块
-- 初始化 Tauri v2 + Vite + React + Tailwind v4 工程。
-- 实现 `tools`、`adb`、`device`、`config`、`env_check`。
-- 验收：`cargo test` 通过；可列出本机小米 12 Pro、读取电量温度与镜头列表、正确输出环境体检报告。
+### 5.1 Tauri v2 关键工程要求
+- `tauri-plugin-single-instance` **必须作为第一个 plugin 注册**；二次启动时唤醒并聚焦已有主窗口。
+- `RunEvent::ExitRequested` / `RunEvent::Exit` 与 Ctrl-C 信号确保调用 `SessionManager::shutdown_all()`，回收所有子进程、远端 PID、`adb forward`、OBS 实例及 `user.ini` 还原。
 
-### Milestone 2：原生 Rust 音频引擎（含 Mac 真机联调）
-- 在本机安装 `blackhole-2ch`（验证权限与系统音频设备可见）。
-- 实现 `AudioEngine`（`scrcpy-server` raw PCM TCP 拉流 + DSP + `ringbuf` 漂移水位控制 + `cpal` 定向写入虚拟声卡）。
-- 验收：运行 `MicOnly` 模式，**不改动系统默认扬声器**，实时 RMS 电平条随说话跳动，macOS 系统设置「输入 → BlackHole 2ch」能清晰收到小米 12 Pro 麦克风声音且无爆音、延迟 < 50ms。
-
-### Milestone 3：视频引擎 + OBS 联动 + 三模式状态机 + 托盘
-- 实现 `VideoEngine`、`ObsVirtualCamSink`（macOS `CGWindowID` 精准绑定 + Windows `window_capture` 适配）、`SessionManager`、`TrayController`、`open_screen_control`。
-- 验收：`VideoOnly` 与 `Both` 模式均能稳定点亮 4K/1080p 画面并激活 `OBS Virtual Camera`；`Both` 模式下视频+麦克风并发稳定运行；切换模式、关闭窗口缩托盘、彻底退出均零僵尸进程、零端口转发残留。
-
-### Milestone 4：完整前端功能页面 + 打包与跨平台构建文件
-- 完成实用清晰的前端界面（设备栏、三模式控制、音视频参数、实时电平条、体检面板、日志抽屉）。
-- 完成 macOS 本地 `pnpm tauri build` 验证（生成 `.app`/`.dmg`），补充 Windows 构建脚本与 GitHub Actions workflow。
-- 编写 `README.md`（含 Mac 与 Windows 安装步骤、依赖说明与故障排查）。
-
----
-
-## 7. 待 Codex 评审重点关注的问题
-
-1. **音频引擎稳定性与边界**：
-   - `scrcpy-server` `raw_stream=true` 的 PCM 字节对齐（TCP `read` 可能读到奇数字节导致 `i16` 错位！）与断线重连处理；
-   - `cpal` 跨平台（CoreAudio / WASAPI）非 48kHz 设备兼容策略及 `ringbuf` 欠载/溢出抖动控制；
-   - `adb shell` 启动的远端 `app_process` 在本地进程被 kill 时是否会在 Android 上残留占用麦克风（需评估是否用 `kill`/`pkill` 或关闭 TCP socket 让 `scrcpy-server` 自行退出）。
-2. **OBS 配置隔离与并发竞态**：
-   - 当用户本机已运行自己的 OBS 实例时，如何准确区分并安全提示而不破坏用户环境；
-   - OBS 退出后磁盘写回与写入 `PhoneCam.json` 的时序保障；
-   - Windows `window_capture`（WGC）对无边框 SDL3 窗口的精确匹配字符串与多显示器兼容性。
-3. **Tauri v2 工程结构与权限安全**：
-   - Tauri v2 capabilities、托盘行为、单实例防多开（`tauri-plugin-single-instance`）、Mac 窗口焦点与权限处理；
-   - Windows 端 `adb`/`scrcpy` 子进程创建时隐藏黑色 CMD 弹窗（`CREATE_NO_WINDOW`）。
-4. **遗漏项或过度设计检查**：
-   - 哪些设计在 v1 过于复杂可以简化？哪些隐藏坑点尚未覆盖？
+### 5.2 验收矩阵（区分本机实测与 Windows 待实机验收边界）
+- **macOS 本机真机必验项（实施阶段在 Mac mini + 小米 12 Pro + BlackHole 2ch + OBS 33.0.3 上完成）**：
+  1. `cargo test` 单元测试（含 4B PCM 拆包对齐、31位 scid、ringbuf 漂移/欠载重缓冲、OBS 场景标记防覆写、状态机代号取消回滚）；
+  2. `MicOnly` 真机实测：不改系统默认扬声器，说话电平实时跳动，消费端瞬时静音生效，实测音频延迟并记录；
+  3. `VideoOnly` & `Both` 真机实测：obs-websocket 4 项核验通过（`sourceWidth > 0 && sourceHeight > 0`）后自动开启 `OBS Virtual Camera`；无误播其他 OBS 场景；
+  4. 故障恢复实测：运行中拔线/断 Wi-Fi、存在外部 OBS 时拒绝接管、快速切换模式、退出 App 后检查 `ps` / `adb forward --list` / 手机端 `ps` 零残留；
+  5. `pnpm tauri build` 生成 macOS `.app` / `.dmg` 安装包。
+- **Windows 端构建与实机验收清单（代码完整实现 + CI 自动构建 + 交付给主机实机验证）**：
+  1. `scripts/build-windows.ps1` 与 `.github/workflows/release.yml`（`windows-latest`）编译通过；
+  2. 实机待验项：VB-Cable 音频延迟与无爆音、OBS WGC (`priority: 1`, `method: 2`, `client_area: true`) 在 100%/125%/150% DPI 缩放下的实际源尺寸与画质、拔线恢复、外部 OBS 拒绝接管与零残留。
