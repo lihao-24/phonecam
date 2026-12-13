@@ -20,6 +20,7 @@ import {
   BatteryMedium,
   Thermometer,
   CheckCircle2,
+  Info,
   X,
   Usb,
 } from "lucide-react";
@@ -241,7 +242,7 @@ function App() {
           <img width={36} src={logo} />
           <h1>PhoneCam</h1>
           <span className={"badge " + (manual ? "waiting" : state.phase)}>
-            {manual ? "待确认" : phases[state.phase]}
+            {manual ? "视频待确认" : phases[state.phase]}
           </span>
         </div>
         <button
@@ -359,10 +360,13 @@ function App() {
       {manual && (
         <section className="manual row">
           <div>
-            <b>请在 OBS 中核实画面，再手动启动虚拟摄像机</b>
+            <b>
+              视频待确认：请在 OBS 中核实画面并手动点击「启动虚拟摄像机」，确认后点右侧完成
+              {active && (cfg.muted ? "（麦克风已静音）" : "（麦克风已正常工作）")}
+            </b>
             <small>
-              自动核验未通过。{active ? "确认前麦克风保持静音。" : ""}可在 OBS
-              自行开启带密码的 WebSocket。
+              如需全自动开播，可在 OBS 中开启带密码的 WebSocket。
+              {cfg.obs_tray && "若未看到 OBS 窗口，请从系统托盘打开。"}
             </small>
           </div>
           <button
@@ -370,7 +374,7 @@ function App() {
               act("confirm_manual", { sessionId: state.session_id })
             }
           >
-            已核实并启动
+            已在 OBS 开启
           </button>
         </section>
       )}
@@ -383,11 +387,10 @@ function App() {
             </h2>
             <button
               className={cfg.muted ? "stop" : ""}
-              disabled={manual && active}
               onClick={() => audio({ muted: !cfg.muted })}
             >
-              {cfg.muted || (manual && active) ? <MicOff /> : <Mic />}
-              {manual && active ? "安全静音" : cfg.muted ? "取消静音" : "静音"}
+              {cfg.muted ? <MicOff /> : <Mic />}
+              {cfg.muted ? "取消静音" : "静音"}
             </button>
           </div>
           <fieldset disabled={!idle}>
@@ -558,11 +561,15 @@ function App() {
                 <input
                   type="checkbox"
                   checked={cfg.obs_tray}
+                  aria-describedby="obs-tray-hint"
                   onChange={(e) => save({ obs_tray: e.target.checked })}
                 />
                 OBS 启动到托盘
               </label>
             </div>
+            <small id="obs-tray-hint" className="col-span-2">
+              仅在 OBS 已开启带密码的 WebSocket 时生效，方便手动开播时找到窗口。
+            </small>
           </fieldset>
         </section>
       </div>
@@ -592,7 +599,7 @@ function App() {
         {checks.map((x) => (
           <div className="check" key={x.name}>
             <b className={x.status}>
-              <CheckCircle2 />
+              {x.status === "info" ? <Info /> : <CheckCircle2 />}
               {x.name}
             </b>
             <small>{x.detail}</small>

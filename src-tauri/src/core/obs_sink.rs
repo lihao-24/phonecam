@@ -1,5 +1,6 @@
 use super::{config::Config, obs_files::*, obs_ws::Client, tools, video_engine::VideoSink};
 use anyhow::{ensure, Result};
+use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -47,27 +48,31 @@ pub struct ObsVirtualCamSink {
     pub size: Option<[u64; 2]>,
     stopped: bool,
 }
+
+fn websocket_settings(root: &Path) -> Option<Value> {
+    let cfg = tools::read_json(&root.join("plugin_config/obs-websocket/config.json")).ok()?;
+    (cfg["server_enabled"] == true
+        && cfg["auth_required"] == true
+        && cfg["server_password"]
+            .as_str()
+            .is_some_and(|p| !p.trim().is_empty())
+        && matches!(cfg["server_port"].as_u64(), Some(1..=65535)))
+    .then_some(cfg)
+}
+
 impl ObsVirtualCamSink {
     fn verify(
         &mut self,
+        cfg: &Value,
         r: &Path,
         m: &Manifest,
         t: &Target,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        let cfg = tools::read_json(&r.join("plugin_config/obs-websocket/config.json"))?;
-        ensure!(
-            cfg["server_enabled"] == true
-                && cfg["auth_required"] == true
-                && cfg["server_password"]
-                    .as_str()
-                    .is_some_and(|x| !x.is_empty()),
-            "未开启认证服务"
-        );
         for _ in 0..32 {
             check()?;
             ensure!(self.child.try_wait()?.is_none(), "OBS 已退出");
-            if let Ok(mut ws) = Client::connect(&cfg) {
+            if let Ok(mut ws) = Client::connect(cfg) {
                 for _ in 0..10 {
                     check()?;
                     if let Ok(size) = ws.verify(r, m, t) {
@@ -114,7 +119,8 @@ impl VideoSink for ObsVirtualCamSink {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if c.obs_tray {
+        let ws = websocket_settings(&r);
+        if c.obs_tray && ws.is_some() {
             cmd.arg("--minimize-to-tray");
         }
         #[cfg(windows)]
@@ -128,7 +134,9 @@ impl VideoSink for ObsVirtualCamSink {
             size: None,
             stopped: false,
         };
-        let _ = this.verify(&r, &m, t, check);
+        if let Some(cfg) = ws {
+            let _ = this.verify(&cfg, &r, &m, t, check);
+        }
         check()?;
         ensure!(this.child.try_wait()?.is_none(), "OBS 进程启动失败");
         Ok(this)
@@ -173,4 +181,27 @@ impl Drop for ObsVirtualCamSink {
     fn drop(&mut self) {
         self.stop()
     }
+}
+
+#[test]
+fn tray_requires_configured_authenticated_websocket() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("plugin_config/obs-websocket/config.json");
+    assert!(websocket_settings(root.path()).is_none());
+    let good = json!({"server_enabled":true,"auth_required":true,"server_password":"test-only","server_port":4455});
+    for (key, invalid) in [
+        ("server_enabled", json!(false)),
+        ("auth_required", json!(false)),
+        ("server_password", json!("")),
+        ("server_port", json!(0)),
+        ("server_port", json!(65536)),
+    ] {
+        let mut cfg = good.clone();
+        cfg[key] = invalid;
+        super::config::write_json(&path, &cfg).unwrap();
+        assert!(websocket_settings(root.path()).is_none());
+    }
+    super::config::write_json(&path, &good).unwrap();
+    assert!(websocket_settings(root.path()).is_some());
 }

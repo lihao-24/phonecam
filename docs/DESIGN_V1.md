@@ -76,7 +76,7 @@
   - `revision: u64`: 每次 `SessionSnapshot` 变化时递增，前端按 `revision` 丢弃乱序旧事件。
 - **分路状态与原子语义**：
   - `SessionSnapshot` 独立报告 `phase`（`Idle | Starting | Running | Stopping | Error`）、`mode`、`session_id`、`revision`、`video_state`（`Inactive | Starting | Running | ManualActionRequired | Error`）、`audio_state`（`Inactive | Starting | Running | Error`）、`error_code`、`error_message`。
-  - **`Both` 模式策略**：先启动 `AudioEngine`，成功后再启动 `VideoEngine`（串行避免并发竞争 ADB）；若启动阶段或运行期间任一路发生致命失败，默认执行**全停回滚**并返回清晰错误码；若视频因无法通过 `obs-websocket` 核验而进入 `ManualActionRequired`（待用户手动确认开播），音频通道保持安全静音状态（或由用户一键停止回滚 / 手动确认后解除静音），避免半激活误播声音。
+  - **`Both` 模式**先启动 `AudioEngine`，再启动 `VideoEngine`。任一路致命失败时全停回滚并报告错误。启动中、停止中和异常停机时保持 `hold = true`。两路启动成功后立即解除 `hold`，视频进入 `ManualActionRequired` 也不影响音频。麦克风按用户的 `mute` 设置输出，面板和托盘均可切换静音。「已在 OBS 开启」仅确认当前会话的视频状态。
 
 ---
 
@@ -181,6 +181,7 @@
      - `method: 2`（Windows Graphics Capture）、`client_area: true`、`cursor: false`、`scale_filter: "lanczos"`、`bounds_type: 2`。
 5. **彻底去掉 `--startvirtualcam` 盲启 → 只读复用已启用且带密码的 `obs-websocket` 严格核验后开播**：
    - 启动 OBS 时**绝不传 `--startvirtualcam`**！
+   - 仅在用户勾选「OBS 启动到托盘」、WebSocket 已启用认证、密码非空且端口有效时传 `--minimize-to-tray`。自动开播成功后，若已勾选该选项则将 PhoneCam 带回前台。核验失败时提示用户从托盘打开 OBS 手动开播。
    - **安全红线**：因 OBS 33 `obs-websocket` 5.7.6 底层按协议族监听无法保证仅绑定回环网卡，**PhoneCam 绝不替未配置的用户默认开启 `obs-websocket`**！
    - 仅当用户已在 OBS 中主动开启 `obs-websocket` 且启用认证密码（读取 OBS 自身 `plugin_config/obs-websocket/config.json` 中 `server_enabled == true && auth_required == true && server_password` 非空）时，PhoneCam 才在确认自有 OBS 进程存活的前提下连接本机 `127.0.0.1:<port>` 并完成 SHA256 鉴权，**依次严格核验 5 项**：
      1. `GetSceneCollectionList` → `currentSceneCollectionName == "PhoneCam"`；
@@ -200,7 +201,7 @@
   4. OBS Studio 安装路径；
   5. **macOS 专属权限诚实边界**：
      - OBS 相机扩展：解析 `systemextensionsctl list` 核实 `com.obsproject.obs-studio.mac-camera-extension` 为 `[activated enabled]`；
-     - **OBS 屏幕录制权限**：明确不误用 `CGPreflightScreenCaptureAccess()`（那只查 PhoneCam 自身而非 OBS！），体检页如实标示为「运行时通过 OBS 源实际画面尺寸自动验证（需在系统设置 → 录屏与系统录音中允许 OBS）」。
+     - **OBS 屏幕录制权限**使用中性蓝灰色 `info` 提示。macOS 无法跨应用检测 OBS 的录屏权限，已在系统设置允许 OBS 时可忽略。源尺寸仅用于几何检查。
 
 ---
 
@@ -218,6 +219,7 @@
 - `get_session_state() -> SessionSnapshot`
 - `start_session(mode: RunMode, serial: String) -> SessionSnapshot`
 - `stop_session() -> SessionSnapshot`
+- `confirm_manual(session_id: String) -> ()`（仅确认当前运行会话的视频状态）
 - `set_audio_controls(muted: bool, gain: f32, noise_gate_db: f32) -> ()`
 - `open_screen_control(serial: String) -> ()`
 - `reset_adb_server() -> ()`（仅 `Idle` 时允许）

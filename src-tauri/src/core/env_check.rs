@@ -70,8 +70,8 @@ pub fn report(portable: &str) -> Vec<Check> {
         );
         v.push(Check {
             name: "屏幕录制权限",
-            status: "warn",
-            detail: "请在系统设置中允许 OBS 录屏并核实预览画面".into(),
+            status: "info",
+            detail: "macOS 无法跨应用检测 OBS 的录屏权限；若已在「系统设置 → 隐私与安全性 → 录屏与系统录音」允许 OBS，可直接忽略".into(),
         });
     }
     if obs_sink::running().unwrap_or(true) {

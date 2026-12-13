@@ -38,6 +38,32 @@ pub struct Snapshot {
     pub error_message: String,
 }
 impl Snapshot {
+    fn started(&mut self, ctl: &Controls, size: Option<[u64; 2]>) {
+        // Only initialization and teardown hold the audio output. OBS confirmation is video-only.
+        self.phase = "Running";
+        self.obs_source_size = size;
+        if self.mode != Some(Mode::MicOnly) {
+            self.video_state = if size.is_some() {
+                "Running"
+            } else {
+                "ManualActionRequired"
+            };
+        }
+        ctl.hold.store(false, SeqCst);
+        self.muted = ctl.muted();
+    }
+
+    fn confirm_video(&mut self, id: &str) -> Result<()> {
+        ensure!(
+            self.session_id == id
+                && self.phase == "Running"
+                && self.video_state == "ManualActionRequired",
+            "会话已变化"
+        );
+        self.video_state = "Running";
+        Ok(())
+    }
+
     fn new(mode: Option<Mode>) -> Self {
         Self {
             phase: "Idle",
@@ -221,13 +247,7 @@ impl SessionManager {
     }
     pub fn confirm(&self, id: String) -> Result<()> {
         let mut s = self.inner.lock().unwrap();
-        ensure!(
-            s.snap.session_id == id && s.snap.video_state == "ManualActionRequired",
-            "会话已变化"
-        );
-        s.ctl.hold.store(false, SeqCst);
-        s.snap.video_state = "Running";
-        s.snap.muted = s.ctl.muted();
+        s.snap.confirm_video(&id)?;
         s.snap.revision += 1;
         let snap = s.snap.clone();
         drop(s);
@@ -327,7 +347,13 @@ impl SessionManager {
                         || s.video.as_mut().is_some_and(|v| !v.healthy())
                     {
                         let g = s.g;
-                        self.update(g, |s| s.phase = "Stopping");
+                        if let Some(a) = &s.audio {
+                            a.ctl.hold.store(true, SeqCst);
+                        }
+                        self.update(g, |s| {
+                            s.phase = "Stopping";
+                            s.muted = true;
+                        });
                         drop(active.take());
                         self.fail(g, "音视频连接已中断，会话已停止".into());
                     }
@@ -396,21 +422,12 @@ impl SessionManager {
         }
         check()?;
         ensure!(!ctl.failed.load(Relaxed), "音频已断开");
-        self.update(g, |s| {
-            ctl.hold.store(manual, SeqCst);
-            s.phase = "Running";
-            s.obs_source_size = size;
-            s.muted = ctl.muted();
-            if mode != Mode::MicOnly {
-                s.video_state = if manual {
-                    "ManualActionRequired"
-                } else {
-                    "Running"
-                }
-            }
-        });
+        self.update(g, |s| s.started(&ctl, size));
+        if c.obs_tray && size.is_some() && self.check(g).is_ok() {
+            crate::show(&self.app);
+        }
         self.log(if manual {
-            "请手动核实 OBS 画面，音频保持静音"
+            "视频待确认，请在 OBS 中核实画面并启动虚拟摄像机"
         } else {
             "会话已启动"
         });
@@ -421,4 +438,43 @@ struct Session {
     g: u64,
     audio: Option<AudioEngine>,
     video: Option<VideoEngine>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_video_does_not_gate_audio_or_change_mute_preference() {
+        for muted in [false, true] {
+            let ctl = Controls::default();
+            ctl.hold.store(true, SeqCst);
+            ctl.set(muted, 1., -60.);
+            assert!(ctl.muted());
+            let mut snap = Snapshot::new(Some(Mode::Both));
+            snap.audio_state = "Running";
+            snap.started(&ctl, None);
+            assert_eq!(snap.video_state, "ManualActionRequired");
+            assert_eq!(snap.audio_state, "Running");
+            assert_eq!(snap.muted, muted);
+            assert_eq!(ctl.muted(), muted);
+            ctl.set(!muted, 1., -60.);
+            snap.muted = ctl.muted();
+            assert!(snap.confirm_video("stale").is_err());
+            snap.confirm_video(&snap.session_id.clone()).unwrap();
+            assert_eq!(snap.video_state, "Running");
+            assert_eq!(snap.muted, !muted);
+            assert_eq!(ctl.muted(), !muted);
+        }
+    }
+
+    #[test]
+    fn stopping_rejects_late_confirmation() {
+        let mut snap = Snapshot::new(Some(Mode::Both));
+        snap.phase = "Stopping";
+        snap.video_state = "ManualActionRequired";
+        snap.muted = true;
+        assert!(snap.confirm_video(&snap.session_id.clone()).is_err());
+        assert!(snap.muted);
+    }
 }

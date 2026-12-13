@@ -40,7 +40,7 @@ export interface Snapshot {
 }
 export interface Check {
   name: string;
-  status: string;
+  status: "ok" | "missing" | "warn" | "info";
   detail: string;
 }
 export interface Level {

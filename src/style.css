@@ -347,6 +347,9 @@ dialog > * + * {
 .check svg {
   margin-right: 6px;
 }
+.check .info {
+  color: #506a86;
+}
 @media (max-width: 930px) {
   main {
     padding: 15px;
