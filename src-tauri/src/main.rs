@@ -1,1 +1,2 @@
-fn main(){}
+mod core;
+fn main() {}
