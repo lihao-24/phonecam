@@ -1,4 +1,4 @@
-# PhoneCam v1 技术架构与实施设计方案（v1.1 评审修订版）
+# PhoneCam v1 技术架构与实施设计方案（v1.2 评审定稿）
 
 > **项目路径**：`/Users/hao/Desktop/code/phonecam`  
 > **技术栈**：Tauri v2（Rust 后端 + React / TypeScript / Tailwind CSS 前端）  
@@ -69,14 +69,14 @@
 ```
 
 ### 2.1 单一状态机与代号取消机制（`core/state.rs`）
-- **唯一入口**：前端 IPC（`start_session` / `stop_session` / `set_audio_controls`）与系统托盘菜单全部路由到同一个 `SessionManager`，由 `tokio::sync::Mutex` 串行化状态迁移。
+- **唯一入口与无长锁原则**：前端 IPC（`start_session` / `stop_session` / `set_audio_controls`）与系统托盘菜单全部路由到同一个 `SessionManager`。**互斥锁绝不跨慢 I/O（网络/子进程/文件/睡眠）**：锁内仅做状态校验、递增 `generation`/`revision`、登记或移出待停止句柄；所有慢 I/O 均在锁外执行，每步关键节点重新获取短锁核对 `generation`。
 - **代号与版本**：
   - `session_id`: 每次启动生成的短唯一标识（如 `pc_7a3f1c02`），用于日志追踪、窗口唯一标题、远端 JAR 隔离。
-  - `generation: u64`: 每次 `start_session` 或 `stop_session` 单调递增；异步启动的每一步（push JAR、forward、TCP 握手、启动 scrcpy、查窗口句柄、启动 OBS、websocket 核验）之前都检查 `current_gen == my_gen`，一旦过期立刻中止并执行已创建资源的逆序回滚。
+  - `generation: u64`: 每次 `start_session` 或 `stop_session` 单调递增；异步启动的每一步（push JAR、forward、TCP 握手、启动 scrcpy、查窗口句柄、启动 OBS、websocket 核验、`StartVirtualCam` 前后）都检查 `current_gen == my_gen`，一旦过期立刻中止并执行已创建资源的逆序回滚（若刚调用了 `StartVirtualCam` 发现过期，立即执行补偿 `StopVirtualCam`）。
   - `revision: u64`: 每次 `SessionSnapshot` 变化时递增，前端按 `revision` 丢弃乱序旧事件。
 - **分路状态与原子语义**：
   - `SessionSnapshot` 独立报告 `phase`（`Idle | Starting | Running | Stopping | Error`）、`mode`、`session_id`、`revision`、`video_state`（`Inactive | Starting | Running | ManualActionRequired | Error`）、`audio_state`（`Inactive | Starting | Running | Error`）、`error_code`、`error_message`。
-  - **`Both` 模式策略**：先启动 `AudioEngine`，成功后再启动 `VideoEngine`（串行避免并发竞争 ADB）；若启动阶段或运行期间任一路发生致命失败，默认执行**全停回滚**并返回清晰错误码（避免半残状态误导用户以为开着麦或开着摄像头）。
+  - **`Both` 模式策略**：先启动 `AudioEngine`，成功后再启动 `VideoEngine`（串行避免并发竞争 ADB）；若启动阶段或运行期间任一路发生致命失败，默认执行**全停回滚**并返回清晰错误码；若视频因无法通过 `obs-websocket` 核验而进入 `ManualActionRequired`（待用户手动确认开播），音频通道保持安全静音状态（或由用户一键停止回滚 / 手动确认后解除静音），避免半激活误播声音。
 
 ---
 
@@ -127,8 +127,8 @@
    - **平滑微调**：根据当前缓冲水位偏离 30ms 的程度，对重采样步进率施加 ±0.3% 以内的微小比例调节（人耳完全无感），长期运行 2 小时+ 不积压也不欠载；
    - **消费端保护**：
      - 极端积压（网络突发抖动 > 80ms）：在消费端每次限量快进/丢弃少量帧回归 30ms 水位；
-     - 欠载（underrun）：平滑淡出至 `0.0` 并进入短时「重缓冲状态」，待缓冲重新蓄满至 30ms 后平滑淡入恢复，避免高频咔哒爆音；
-     - **瞬时静音（消费端生效）**：`muted: AtomicBool` 在 `cpal` 回调消费端直接生效（输出 `0.0`），确保点击闭麦 0ms 立即生效，不漏播 ringbuf 中残留音频！
+     - 欠载（underrun）：平滑淡出至静音零点并进入短时「重缓冲状态」，待缓冲重新蓄满至 30ms 后平滑淡入恢复，避免高频咔哒爆音；
+     - **瞬时静音（消费端生效且持续丢弃积压）**：`muted: AtomicBool` 在 `cpal` 回调消费端直接生效——静音期间**仍按正常节奏从 ringbuf 读取并丢弃静音期间的数据**（避免取消静音时突然喷出旧积压声音！），同时按协商格式输出精确静音零点（`F32 => 0.0`, `I16 => 0`, **`U16 => 32768 (0x8000)` 绝不写 0**）！
 4. **实时电平与 DSP**：
    - 增益（`gain: AtomicU32`，f32 bits，0.0–3.0x + `clamp(-1.0, 1.0)`）与平滑噪声门限（attack 10ms / release 120ms）在入队或消费前应用；
    - **仅在主窗口可见时**每 50ms（20Hz）发射 `audio-level` 事件，窗口隐藏到托盘时自动停止推送节省 CPU/IPC。
@@ -150,11 +150,10 @@
 #### 3.4.1 `scrcpy` 采集窗口启动
 - 视频与音频使用各自独立的 `scid`（`scrcpy` CLI 自身生成独立 `scid`），且视频与坏屏遥控均强制 `--no-audio`。
 - 唯一窗口标题：`PhoneCam-Capture-<session_id>`。
-- 采集与输出清晰分离：
-  - `--camera-size=<capture_size>`（默认 `3840x2160` 4K 超采样，可选 `1920x1080` / `1280x720`）
-  - `--window-width=<output_w> --window-height=<output_h>`（默认 `1920x1080`，可选 `1280x720`）
-  - `--window-borderless --window-x=0 --window-y=0`
-  - 编码：`--video-codec=<h265|h264>` + `--video-bit-rate=<bitrate>`（不硬编码厂商专属 encoder 名，跨安卓机型通用）。
+- 完整 `scrcpy` 采集参数（缺一不可）：
+  - `scrcpy -s <serial> --video-source=camera --camera-id=<camera_id> --camera-size=<capture_size> --camera-fps=<fps> --video-codec=<h265|h264> --video-bit-rate=<bitrate> --no-audio --window-title=PhoneCam-Capture-<session_id> --window-borderless --window-width=<output_w> --window-height=<output_h> --window-x=0 --window-y=0`（外加可选 `--camera-zoom=<zoom>`、`--capture-orientation=<orient>`）；
+  - 采集与输出清晰分离：`capture_size` 默认 `3840x2160`（4K 超采样，可选 `1920x1080` / `1280x720`）；`output_w x output_h` 默认 `1920x1080`（可选 `1280x720`）；
+  - 编码不硬编码厂商专属 encoder 名，跨安卓机型通用。
 - 窗口可见性核实：
   - **macOS**：按 `scrcpy` 子进程 PID 通过 `core-graphics` 轮询定位 `kCGWindowLayer == 0`、`kCGWindowIsOnscreen == true` 且宽高 >= 100 的可见 `CGWindowID`；
   - **Windows**：通过 Win32 `EnumWindows` + `GetWindowThreadProcessId` 按 `scrcpy` PID 核实可见、非最小化（`!IsIconic`）顶层 `HWND` 与实际标题匹配。
@@ -162,14 +161,17 @@
 #### 3.4.2 OBS 配置安全隔离与「先核验、后开播」零误播门禁（彻底修复 P0 隐私风险）
 1. **绝不接管或强杀非自有 OBS**：
    - 启动前检测系统是否存在运行中的 OBS 进程；若存在且非 PhoneCam 当前管理的 PID，**直接拒绝接管并报错 `OBS_EXTERNAL_RUNNING`**（提示用户先关闭自己的 OBS，避免破坏用户直播/录屏）。
-2. **文件所有权标记与原子写入**：
-   - PhoneCam 创建的 `PhoneCam.json` 在顶层写入专属标记 `"phonecam_managed": true`（与专属固定 UUID `11111111-7068-4f6e-8c61-000000000001`）；`basic.ini` 写入 `[PhoneCam] Managed=true`。
-   - 若目标路径已存在同名 `PhoneCam.json` 或 `PhoneCam` Profile 但**无 PhoneCam 标记**，拒绝覆盖并报错 `OBS_CONFLICT_UNMANAGED_PROFILE`！
+2. **私有清单 + 持久 UUID 双核验（解决 OBS 保存重建 JSON 剥离顶层字段的问题）与原子写入**：
+   - OBS 保存场景集合时会重建 JSON 并剥离自定义顶层键，因此**不依赖顶层自定义字段**，改用双核验机制：
+     - PhoneCam 在 `app_config_dir()/managed_obs.json` 私有清单中记录受管的固定 `scene_uuid`、`source_uuid`、`scene_collection_name`、`profile_name`；
+     - 写入 `PhoneCam.json` 时固定使用清单中的 `scene_uuid` 和 `source_uuid`（OBS 持久化并原样保留场景与源的 UUID）；写入 `basic.ini` 时保留专属节标记；
+     - 二次启动前若磁盘已存在 `PhoneCam.json`，必须核验其场景与源 UUID 与私有清单匹配（若无私有清单或 UUID 不匹配、或混入了非受管源），**拒绝覆盖并报错 `OBS_CONFLICT_UNMANAGED_PROFILE`**！
    - 仅在确认自有 OBS 进程完全退出后，使用 **写 `.tmp` → `fs::rename` 原子替换** 更新场景和配置。
 3. **平台配置隔离策略**：
    - **Windows**：若用户配置了便携可写目录的 OBS，优先以 `--portable` 彻底隔离配置；若使用标准安装的 OBS，则与 macOS 一致使用独立 `PhoneCam` Profile/Collection + 退出还原策略。
    - **macOS（共享 OBS 配置目录）**：
-     - 若 `~/Library/Application Support/obs-studio/user.ini` 已存在，启动前记录用户原本的 `[Basic] Profile / ProfileDir / SceneCollection / SceneCollectionFile`；在 `stop_session` 确认自有 OBS 彻底退出后，将 `user.ini` 中的默认指针**还原为用户原本的配置**（防止永久篡改用户日常 OBS 默认场景）。
+     - 启动 OBS 时始终显式传 `--profile PhoneCam --collection PhoneCam --disable-updater --disable-missing-files-check`（不传 `--startvirtualcam`）；
+     - 若 `~/Library/Application Support/obs-studio/user.ini` 已存在，启动前记录用户原本的 `[Basic] Profile / ProfileDir / SceneCollection / SceneCollectionFile`；在 `stop_session` 确认**无外部 OBS 运行且当前 `user.ini` 指针仍指向 `PhoneCam`** 时，才将指针还原为用户原值（避免覆盖用户在别处修改过的配置）；
      - 若 `user.ini` 不存在，提示并初始化最小配置（`FirstRun=true`），首次需用户完成 OBS 相机扩展与屏幕录制授权。
 4. **平台专属窗口捕获源参数**：
    - **macOS (`screen_capture`)**：`type: 1`, `window: <cg_window_id>`, `show_cursor: false`, `show_hidden_windows: true`，`scale_filter: "lanczos"`，`bounds_type: 2`。
@@ -177,16 +179,16 @@
      - 显式设置 **`priority: 1`**（按窗口标题优先匹配，规避 OBS 33 `priority: 0` 类匹配与 `SDL_app` 特判的不确定性）；
      - `window`: `"PhoneCam-Capture-<session_id>:SDL_app:scrcpy.exe"`（配合按 PID 核实后的真实类名/标题拼接）；
      - `method: 2`（Windows Graphics Capture）、`client_area: true`、`cursor: false`、`scale_filter: "lanczos"`、`bounds_type: 2`。
-5. **彻底去掉 `--startvirtualcam` 盲启 → 改用经认证的本地 `obs-websocket` 核验后开播**：
+5. **彻底去掉 `--startvirtualcam` 盲启 → 只读复用已启用且带密码的 `obs-websocket` 严格核验后开播**：
    - 启动 OBS 时**绝不传 `--startvirtualcam`**！
-   - 为 OBS 启用本地认证 `obs-websocket`（仅监听 `127.0.0.1`，读取 OBS 自身的 `plugin_config/obs-websocket/config.json` 中端口与密码，或在首次无人配置时初始化高端口 + 随机强密码并仅绑定 `127.0.0.1`，不覆写用户已有密码）。
-   - OBS 启动后，PhoneCam 通过 `obs-websocket` v5 协议（SHA256 鉴权）连上本机 OBS，**依次严格核验 4 项**：
+   - **安全红线**：因 OBS 33 `obs-websocket` 5.7.6 底层按协议族监听无法保证仅绑定回环网卡，**PhoneCam 绝不替未配置的用户默认开启 `obs-websocket`**！
+   - 仅当用户已在 OBS 中主动开启 `obs-websocket` 且启用认证密码（读取 OBS 自身 `plugin_config/obs-websocket/config.json` 中 `server_enabled == true && auth_required == true && server_password` 非空）时，PhoneCam 才在确认自有 OBS 进程存活的前提下连接本机 `127.0.0.1:<port>` 并完成 SHA256 鉴权，**依次严格核验 5 项**：
      1. `GetSceneCollectionList` → `currentSceneCollectionName == "PhoneCam"`；
      2. `GetCurrentProgramScene` → `currentProgramSceneName == "PhoneCam"`；
-     3. `GetSceneItemList` → 场景内仅包含预期的 `PhoneCam Camera` 源且 `sceneItemEnabled == true`；
-     4. `GetSceneItemTransform` → 核实 `sourceWidth > 0 && sourceHeight > 0`（**实锤证明抓到了真实画面而非黑屏/缺权限/丢窗口！**）。
-   - **仅当 4 项核验全部通过后**，才调用 `StartVirtualCam`，并调用 `GetVirtualCamStatus` 确认 `outputActive == true`！
-   - **Fail-Closed 降级**：如果用户关闭了 obs-websocket、密码未配或任一项核验失败（含 macOS OBS 尚无屏幕录制权限导致 `sourceWidth == 0`），**绝不自动启动虚拟摄像头**；状态置为 `video_state = ManualActionRequired`，在界面明确提示用户在 OBS 窗口里确认画面正常后手动点击「启动虚拟摄像机」或检查权限！
+     3. `GetSceneItemList` → 场景内仅包含预期的 `PhoneCam Camera` 源（核对 `sourceUuid` 与私有清单一致）且 `sceneItemEnabled == true`；
+     4. `GetInputSettings` → 核验真实输入类型与本会话目标窗口一致（macOS：`screen_capture`, `type == 1`, `window == <本会话 CGWindowID>`；Windows：`window_capture`, `window` 含 `PhoneCam-Capture-<session_id>`, `priority == 1`, `method == 2`），且 `PhoneCam.json` 中 `virtual-camera.type2 == 3`（确认受控 Program 输出路由，不指向其他场景/源），并检查 `GetSceneItemTransform` 几何尺寸 `sourceWidth > 0 && sourceHeight > 0`（注：仅作几何有效性核查，不作为画面非黑屏的绝对证明）；
+     5. 调用 `StartVirtualCam` 前后双次复查 `generation`（若过期立即执行补偿 `StopVirtualCam`），再用 `GetVirtualCamStatus` 确认 `outputActive == true`！
+   - **Fail-Closed 降级**：如果 `obs-websocket` 未启用、未设密码或以上任一项无法核实，**绝不自动启动虚拟摄像头**；状态置为 `video_state = ManualActionRequired`，在界面明确提示用户在 OBS 窗口里确认画面无误后手动点击「启动虚拟摄像机」（若想以后全自动开播，可按界面指引在 OBS 设置中自行开启带密码的 WebSocket）。
 
 ---
 
@@ -237,7 +239,7 @@
 
 ### 5.2 验收矩阵（区分本机实测与 Windows 待实机验收边界）
 - **macOS 本机真机必验项（实施阶段在 Mac mini + 小米 12 Pro + BlackHole 2ch + OBS 33.0.3 上完成）**：
-  1. `cargo test` 单元测试（含 4B PCM 拆包对齐、31位 scid、ringbuf 漂移/欠载重缓冲、OBS 场景标记防覆写、状态机代号取消回滚）；
+  1. `cargo test` 单元测试（必含：4B PCM 拆包对齐、31位 scid、消费端静音丢弃积压与 U16 `0x8000` 静音零点、ringbuf 漂移/欠载重缓冲、OBS 私有清单+UUID 二次启动双核验、同名未受管/错误源拒绝覆盖、错误 `virtual-camera.type2` 路由拒绝自动开播、启动等待中取消并补偿 `StopVirtualCam`、无外部 OBS 且指针仍属本会话时才还原 `user.ini`）；
   2. `MicOnly` 真机实测：不改系统默认扬声器，说话电平实时跳动，消费端瞬时静音生效，实测音频延迟并记录；
   3. `VideoOnly` & `Both` 真机实测：obs-websocket 4 项核验通过（`sourceWidth > 0 && sourceHeight > 0`）后自动开启 `OBS Virtual Camera`；无误播其他 OBS 场景；
   4. 故障恢复实测：运行中拔线/断 Wi-Fi、存在外部 OBS 时拒绝接管、快速切换模式、退出 App 后检查 `ps` / `adb forward --list` / 手机端 `ps` 零残留；
