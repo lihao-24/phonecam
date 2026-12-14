@@ -1,6 +1,6 @@
 # PhoneCam v1 技术架构与实施设计方案（v1.2 评审定稿）
 
-> **项目路径**：`/Users/hao/Desktop/code/phonecam`  
+> **项目名称**：`phonecam`  
 > **技术栈**：Tauri v2（Rust 后端 + React / TypeScript / Tailwind CSS 前端）  
 > **目标平台**：macOS（Apple Silicon 优先，本地真机完整验收）+ Windows 10/11（完整跨平台代码、构建脚本与 CI，实机项按清单验收）  
 > **阶段目标（v1）**：优先把所有核心功能与安全/稳定性边界做扎实；UI 以清晰实用为主，视觉精修放到后续阶段。
