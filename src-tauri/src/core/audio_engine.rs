@@ -1,28 +1,17 @@
 use super::{
-    adb::{self, Lease},
     config::Config,
     dsp::*,
-    tools,
+    scrcpy_session::{Kind, Remote},
 };
 use anyhow::{ensure, Context, Result};
 use cpal::{traits::*, Device, SampleFormat, Stream};
 use ringbuf::{traits::*, HeapRb};
 use std::{
-    io::{BufRead, BufReader, Read},
-    net::{Shutdown, TcpStream},
-    path::{Path, PathBuf},
-    process::{Child, Stdio},
-    sync::{atomic::Ordering::Relaxed, mpsc, Arc},
+    io::Read,
+    path::Path,
+    sync::{atomic::Ordering::Relaxed, Arc},
     thread,
-    time::{Duration, Instant},
 };
-use wait_timeout::ChildExt;
-fn scid() -> String {
-    format!(
-        "{:08x}",
-        ((uuid::Uuid::new_v4().as_u128() as u32) & 0x7fff_ffff).max(1)
-    )
-}
 pub fn devices() -> Vec<String> {
     let mut list = cpal::default_host()
         .output_devices()
@@ -93,107 +82,6 @@ fn handshake(s: &mut impl Read) -> Result<bool> {
     );
     Ok(true)
 }
-struct Remote {
-    dir: PathBuf,
-    lease: Lease,
-    child: Option<Child>,
-    socket: Option<TcpStream>,
-}
-impl Remote {
-    fn open(dir: &Path, cfg: &Config, check: &dyn Fn() -> Result<()>) -> Result<Self> {
-        cfg.validate()?;
-        let tool = tools::Scrcpy::discover()?;
-        check()?;
-        let mut r = Self {
-            dir: dir.into(),
-            lease: Lease {
-                serial: cfg.serial.clone(),
-                scid: scid(),
-                port: None,
-                pid: None,
-            },
-            child: None,
-            socket: None,
-        };
-        let l = &mut r.lease;
-        l.save(dir)?;
-        tools::run(
-            adb::cmd(&cfg.serial)?
-                .arg("push")
-                .arg(&tool.server)
-                .arg(l.jar()),
-            12,
-        )?;
-        check()?;
-        let port = adb::run(
-            &cfg.serial,
-            &[
-                "forward",
-                "tcp:0",
-                &format!("localabstract:scrcpy_{}", l.scid),
-            ],
-        )?
-        .parse::<u16>()?;
-        l.port = Some(port);
-        l.save(dir)?;
-        check()?;
-        let script=format!("echo PHONECAM_PID=$$; exec env CLASSPATH={} app_process / com.genymobile.scrcpy.Server 5.1 scid={} log_level=info video=false audio_source={} audio_codec=raw control=false tunnel_forward=true send_dummy_byte=true send_device_meta=false send_frame_meta=false send_stream_meta=true cleanup=false",l.jar(),l.scid,cfg.source);
-        let mut child = adb::cmd(&cfg.serial)?
-            .args(["shell", &script])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        r.child = Some(child);
-        let (tx, rx) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            let mut line = String::new();
-            let _ = stdout.read_line(&mut line);
-            let _ = tx.send(line);
-            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
-        });
-        l.pid = Some(
-            rx.recv_timeout(Duration::from_secs(4))?
-                .trim()
-                .strip_prefix("PHONECAM_PID=")
-                .context("音频服务未返回 PID")?
-                .parse()?,
-        );
-        l.save(dir)?;
-        let until = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < until {
-            check()?;
-            if let Ok(mut socket) = TcpStream::connect_timeout(
-                &([127, 0, 0, 1], port).into(),
-                Duration::from_millis(250),
-            ) {
-                socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-                if handshake(&mut socket)? {
-                    r.socket = Some(socket);
-                    return Ok(r);
-                }
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        anyhow::bail!("连接手机音频超时")
-    }
-}
-impl Drop for Remote {
-    fn drop(&mut self) {
-        if let Some(s) = self.socket.take() {
-            let _ = s.shutdown(Shutdown::Both);
-        }
-        if let Some(c) = self.child.as_mut() {
-            let _ = c.wait_timeout(Duration::from_millis(1500));
-        }
-        if self.lease.cleanup(&self.dir).is_err() {
-            eprintln!("音频资源待设备重连后回收");
-        }
-        if let Some(c) = self.child.as_mut() {
-            tools::terminate(c);
-        }
-    }
-}
 pub struct AudioEngine {
     stream: Option<Stream>,
     remote: Option<Remote>,
@@ -208,7 +96,8 @@ impl AudioEngine {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         let (d, format) = select(&cfg.output)?;
-        let remote = Remote::open(dir, cfg, check)?;
+        let mut remote = Remote::open(dir, cfg, Kind::Audio, check)?;
+        ensure!(handshake(remote.socket.as_mut().unwrap())?, "音频握手失败");
         check()?;
         let (mut tx, rx) = HeapRb::<Frame>::new(CAPACITY).split();
         let mut mixer = Mixer::new(rx, ctl.clone(), format.sample_rate().0, format.channels());
@@ -241,6 +130,7 @@ impl AudioEngine {
                     break;
                 }
                 dec.feed(&buf[..n], |frame| {
+                    status.audio_ready.store(true, Relaxed);
                     let _ = tx.try_push(frame);
                 });
             }
@@ -268,15 +158,6 @@ impl Drop for AudioEngine {
 mod tests {
     use super::*;
     #[test]
-    fn ids() {
-        for _ in 0..1000 {
-            let s = scid();
-            assert_eq!(s.len(), 8);
-            assert_eq!(s, s.to_lowercase());
-            assert!(i32::from_str_radix(&s, 16).unwrap() > 0);
-        }
-    }
-    #[test]
     fn protocol() {
         assert!(!handshake(&mut &[][..]).unwrap());
         assert!(handshake(&mut &[0, 0, b'r', b'a', b'w'][..]).unwrap());
@@ -294,9 +175,10 @@ mod tests {
             .unwrap()
             .iter()
             .any(|d| d.serial == cfg.serial && d.status == "device"));
-        let cams = super::super::device::cameras(&cfg.serial).unwrap();
+        let cams = super::super::device::cameras(tmp.path(), &cfg.serial, &|| Ok(())).unwrap();
         println!("camera count {}", cams.len());
-        let mut r = Remote::open(tmp.path(), &cfg, &|| Ok(())).unwrap();
+        let mut r = Remote::open(tmp.path(), &cfg, Kind::Audio, &|| Ok(())).unwrap();
+        assert!(handshake(r.socket.as_mut().unwrap()).unwrap());
         let (mut tx, rx) = HeapRb::new(CAPACITY).split();
         let c = Arc::new(Controls::default());
         c.set(false, 1., -90.);
@@ -304,8 +186,8 @@ mod tests {
         let mut dec = Decoder::default();
         let mut peak = 0f32;
         let mut bytes = 0;
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(3) {
             let mut b = [0; 4095];
             let n = r.socket.as_mut().unwrap().read(&mut b).unwrap();
             assert_ne!(n, 0);

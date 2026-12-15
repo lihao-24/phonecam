@@ -1,6 +1,6 @@
 {
   "productName": "PhoneCam",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "identifier": "top.lihao66.phonecam",
   "build": {
     "beforeDevCommand": "pnpm dev",

@@ -34,6 +34,10 @@ pub struct Controls {
     pub mute: AtomicBool,
     pub hold: AtomicBool,
     pub failed: AtomicBool,
+    pub video_ended: AtomicBool,
+    pub cancelled: AtomicBool,
+    pub audio_ready: AtomicBool,
+    pub video_ready: AtomicBool,
     gain: AtomicU32,
     threshold: AtomicU32,
     rms: AtomicU32,
@@ -58,7 +62,11 @@ impl Controls {
             .store(10f32.powf(db / 20.).to_bits(), Relaxed);
     }
     pub fn muted(&self) -> bool {
-        self.mute.load(Relaxed) || self.hold.load(Relaxed)
+        self.mute.load(Relaxed)
+            || self.hold.load(Relaxed)
+            || self.failed.load(Relaxed)
+            || self.video_ended.load(Relaxed)
+            || self.cancelled.load(Relaxed)
     }
     pub fn level(&self) -> Level {
         Level {

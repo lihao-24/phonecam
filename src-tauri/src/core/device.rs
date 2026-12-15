@@ -1,4 +1,4 @@
-use super::{adb, tools};
+use super::{adb, scrcpy_session::Remote};
 use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::{net::Ipv4Addr, thread, time::Duration};
@@ -49,8 +49,12 @@ pub fn list() -> Result<Vec<Device>> {
     }
     Ok(result)
 }
-pub fn cameras(s: &str) -> Result<Vec<String>> {
-    let data = tools::run(tools::Scrcpy::discover()?.cmd(s)?.arg("--list-cameras"), 15)?;
+pub fn cameras(
+    dir: &std::path::Path,
+    s: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Vec<String>> {
+    let data = Remote::cameras(dir, s, check)?;
     let cams = data
         .lines()
         .filter_map(|l| {

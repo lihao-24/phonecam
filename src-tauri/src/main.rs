@@ -31,17 +31,21 @@ async fn list_devices() -> Rpc<Vec<Device>> {
     blocking(device::list).await
 }
 #[tauri::command]
-async fn list_cameras(serial: String) -> Rpc<Vec<String>> {
-    blocking(move || device::cameras(&serial)).await
+async fn list_cameras(serial: String, s: State<'_, Shared>) -> Rpc<Vec<String>> {
+    let s = s.inner().clone();
+    blocking(move || s.cameras(&serial)).await
 }
 #[tauri::command]
 async fn list_audio_output_devices() -> Rpc<Vec<String>> {
     blocking(|| Ok(audio_engine::devices())).await
 }
 #[tauri::command]
-async fn check_environment(s: State<'_, Shared>) -> Rpc<Vec<Check>> {
-    let p = s.config().portable;
-    blocking(move || Ok(env_check::report(&p))).await
+async fn check_environment() -> Rpc<Vec<Check>> {
+    blocking(|| Ok(env_check::report())).await
+}
+#[tauri::command]
+fn windows_host() -> bool {
+    cfg!(windows)
 }
 #[tauri::command]
 async fn reset_adb_server(s: State<'_, Shared>) -> Rpc<()> {
@@ -93,10 +97,6 @@ fn start_session(mode: Mode, serial: String, s: State<Shared>) -> Rpc<Snapshot> 
 #[tauri::command]
 fn stop_session(s: State<Shared>) -> Rpc<Snapshot> {
     s.change(None, String::new()).map_err(err)
-}
-#[tauri::command]
-fn confirm_manual(session_id: String, s: State<Shared>) -> Rpc<()> {
-    s.confirm(session_id).map_err(err)
 }
 #[tauri::command]
 fn set_audio_controls(muted: bool, gain: f32, noise_gate_db: f32, s: State<Shared>) -> Rpc<()> {
@@ -192,7 +192,7 @@ fn main() {
             start_session,
             stop_session,
             get_session_state,
-            confirm_manual,
+            windows_host,
             set_audio_controls,
             open_screen_control,
             set_window_visible

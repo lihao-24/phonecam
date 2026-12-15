@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     io::Read,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     thread,
     time::Duration,
@@ -23,19 +23,34 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 pub fn run(c: &mut Command, secs: u64) -> Result<String> {
+    run_checked(c, secs, &|| Ok(()))
+}
+pub fn run_checked(c: &mut Command, secs: u64, check: &dyn Fn() -> Result<()>) -> Result<String> {
+    check()?;
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     fn drain(mut r: impl Read + Send + 'static) -> thread::JoinHandle<String> {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = r.read_to_end(&mut buf);
+            let _ = r.by_ref().take(128 * 1024).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
             String::from_utf8_lossy(&buf).trim().to_owned()
         })
     }
     let out = drain(child.stdout.take().unwrap());
     let err = drain(child.stderr.take().unwrap());
-    let Some(status) = child.wait_timeout(Duration::from_secs(secs))? else {
-        terminate(&mut child);
-        anyhow::bail!("工具执行超时")
+    let deadline = std::time::Instant::now() + Duration::from_secs(secs);
+    let status = loop {
+        if let Some(s) = child.wait_timeout(Duration::from_millis(75))? {
+            break s;
+        }
+        if let Err(e) = check() {
+            terminate(&mut child);
+            return Err(e);
+        }
+        if std::time::Instant::now() >= deadline {
+            terminate(&mut child);
+            anyhow::bail!("工具执行超时")
+        }
     };
     let out = out.join().unwrap_or_default();
     let err = err.join().unwrap_or_default();
@@ -93,21 +108,39 @@ pub fn adb() -> Result<PathBuf> {
         Ok(p)
     })
 }
-pub fn obs(portable: &str) -> Result<PathBuf> {
-    #[cfg(target_os = "macos")]
-    let p = {
-        let _ = portable;
-        PathBuf::from("/Applications/OBS.app/Contents/MacOS/OBS")
-    };
-    #[cfg(windows)]
-    let p = if portable.is_empty() {
-        PathBuf::from(env::var_os("ProgramFiles").unwrap_or_else(|| "C:/Program Files".into()))
-            .join("obs-studio/bin/64bit/obs64.exe")
+pub fn desktop_available() -> bool {
+    find("scrcpy").is_ok()
+}
+pub fn server_51() -> Result<PathBuf> {
+    let server = if let Some(p) = env::var_os("SCRCPY_SERVER_PATH") {
+        PathBuf::from(p)
     } else {
-        Path::new(portable).join("bin/64bit/obs64.exe")
+        let mut roots = dirs();
+        if let Ok(exe) = find("scrcpy").and_then(|p| Ok(p.canonicalize()?)) {
+            if let Some(bin) = exe.parent() {
+                roots.push(bin.into());
+            }
+        }
+        roots
+            .into_iter()
+            .flat_map(|p| {
+                [
+                    p.join("scrcpy-server"),
+                    p.join("scrcpy-server-v5.1"),
+                    p.join("../share/scrcpy/scrcpy-server"),
+                    p.join("../Resources/scrcpy-server"),
+                ]
+            })
+            .find(|p| p.is_file())
+            .ok_or_else(|| anyhow!("SERVER_MISSING"))?
     };
-    ensure!(p.is_file(), "找不到 OBS Studio");
-    Ok(p)
+    ensure!(server.is_file(), "SERVER_MISSING");
+    ensure!(
+        format!("{:x}", Sha256::digest(fs::read(&server)?))
+            == "7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739",
+        "SERVER_HASH_MISMATCH"
+    );
+    Ok(server.canonicalize()?)
 }
 pub struct Scrcpy {
     pub exe: PathBuf,
@@ -121,26 +154,10 @@ impl Scrcpy {
             version.split_whitespace().nth(1) == Some("5.1"),
             "需要 scrcpy 5.1"
         );
-        let bin = exe.parent().unwrap();
-        let server = env::var_os("SCRCPY_SERVER_PATH")
-            .map(PathBuf::from)
-            .or_else(|| {
-                [
-                    bin.join("scrcpy-server"),
-                    bin.join("../share/scrcpy/scrcpy-server"),
-                ]
-                .into_iter()
-                .find(|p| p.is_file())
-            })
-            .ok_or_else(|| anyhow!("缺少 scrcpy-server"))?
-            .canonicalize()?;
-        // Official 5.1 release, also used by Homebrew and Windows packages.
-        ensure!(
-            format!("{:x}", Sha256::digest(fs::read(&server)?))
-                == "7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739",
-            "scrcpy-server 与官方 5.1 不一致"
-        );
-        Ok(Self { exe, server })
+        Ok(Self {
+            exe,
+            server: server_51()?,
+        })
     }
     pub fn cmd(&self, serial: &str) -> Result<Command> {
         let mut c = command(&self.exe);
@@ -149,7 +166,4 @@ impl Scrcpy {
             .args(["-s", serial]);
         Ok(c)
     }
-}
-pub fn read_json(path: &Path) -> Result<serde_json::Value> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
 }

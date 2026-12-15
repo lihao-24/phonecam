@@ -4,6 +4,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Config {
+    pub schema: u32,
     pub serial: String,
     pub wifi: BTreeMap<String, String>,
     pub source: String,
@@ -13,19 +14,17 @@ pub struct Config {
     pub muted: bool,
     pub camera_id: String,
     pub capture_size: String,
-    pub output_size: String,
     pub fps: u32,
     pub codec: String,
     pub bitrate: u32,
     pub rotation: u16,
     pub mirror: bool,
     pub zoom: f32,
-    pub obs_tray: bool,
-    pub portable: String,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
+            schema: 2,
             serial: String::new(),
             wifi: BTreeMap::new(),
             source: "mic-voice-communication".into(),
@@ -35,15 +34,12 @@ impl Default for Config {
             muted: false,
             camera_id: "0".into(),
             capture_size: "3840x2160".into(),
-            output_size: "1920x1080".into(),
             fps: 30,
-            codec: "h265".into(),
-            bitrate: 20,
+            codec: if cfg!(windows) { "h264" } else { "h265" }.into(),
+            bitrate: if cfg!(windows) { 30 } else { 20 },
             rotation: 0,
             mirror: false,
             zoom: 1.,
-            obs_tray: false,
-            portable: String::new(),
         }
     }
 }
@@ -59,13 +55,13 @@ impl Config {
             matches!(
                 self.capture_size.as_str(),
                 "3840x2160" | "1920x1080" | "1280x720"
-            ) && matches!(self.output_size.as_str(), "1920x1080" | "1280x720")
-                && matches!(self.codec.as_str(), "h264" | "h265")
+            ) && matches!(self.codec.as_str(), "h264" | "h265")
                 && matches!(self.rotation, 0 | 90 | 180 | 270)
                 && (1..=120).contains(&self.fps)
                 && (1..=100).contains(&self.bitrate)
                 && (0.1..=100.).contains(&self.zoom)
-                && !self.camera_id.is_empty()
+                && !self.camera_id.trim().is_empty()
+                && self.camera_id.len() <= 128
                 && self
                     .camera_id
                     .bytes()
@@ -79,8 +75,31 @@ impl Config {
         if !p.exists() {
             return Ok(Self::default());
         }
-        let c: Self = serde_json::from_slice(&fs::read(p)?)?;
+        let raw = fs::read(&p)?;
+        let v: serde_json::Value = serde_json::from_slice(&raw)?;
+        let version = v.get("schema").and_then(|n| n.as_u64()).unwrap_or(1);
+        ensure!(version <= 2, "配置版本过新，已保留原文件");
+        let mut c: Self = serde_json::from_value(v)?;
         c.validate()?;
+        if version < 2 || (cfg!(windows) && c.codec == "h265") {
+            let backup = dir.join("config.v1.backup.json");
+            if !backup.exists() {
+                atomic(&backup, &raw)?;
+            } else if fs::read(&backup)? != raw {
+                atomic(
+                    &dir.join(format!("config.{}.backup.json", uuid::Uuid::new_v4())),
+                    &raw,
+                )?;
+            }
+            c.schema = 2;
+            if cfg!(windows) {
+                if c.capture_size == "3840x2160" {
+                    c.fps = c.fps.min(30);
+                }
+                c.codec = "h264".into();
+            }
+            c.save(dir)?;
+        }
         Ok(c)
     }
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -101,4 +120,24 @@ pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
 }
 pub fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
     atomic(path, &serde_json::to_vec_pretty(data)?)
+}
+
+#[test]
+fn migrates_once_without_touching_legacy_backup() {
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path();
+    let old=br#"{"obs_tray":true,"portable":"legacy","output_size":"1280x720","codec":"h265","gain":1.75,"wifi":{"mock":"test"},"muted":true,"camera_id":"3"}"#;
+    fs::write(p.join("config.json"), old).unwrap();
+    for _ in 0..2 {
+        let c = Config::load(p).unwrap();
+        assert!(c.muted);
+        assert_eq!(c.gain, 1.75);
+        assert_eq!(c.wifi["mock"], "test");
+        assert_eq!(c.camera_id, "3");
+        assert_eq!(fs::read(p.join("config.v1.backup.json")).unwrap(), old);
+        assert!(!fs::read_to_string(p.join("config.json"))
+            .unwrap()
+            .contains("obs_tray"));
+    }
+    assert_eq!(fs::read_dir(p).unwrap().count(), 2);
 }

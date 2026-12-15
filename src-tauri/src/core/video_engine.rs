@@ -1,192 +1,252 @@
-use super::{config::Config, obs_files::Target, obs_sink::ObsVirtualCamSink, tools};
-use anyhow::{ensure, Result};
-use serde_json::json;
-use std::{
-    path::Path,
-    process::{Child, Stdio},
-    thread,
-    time::Duration,
+use super::{
+    config::Config,
+    dsp::Controls,
+    scrcpy_session::{Kind, Remote},
+    video::{self, Decoder, Frame, Sink},
+    video_stream::{Codec, Demuxer},
 };
-#[cfg(target_os = "macos")]
-fn locate(pid: u32, _title: &str) -> Option<Target> {
-    use core_foundation::{
-        base::{CFType, TCFType},
-        dictionary::CFDictionary,
-        number::CFNumber,
-        string::CFString,
-    };
-    use core_graphics::window::*;
-    type Dict = CFDictionary<CFString, CFType>;
-    fn num(d: &Dict, k: &str) -> Option<i64> {
-        d.find(CFString::new(k))?.downcast::<CFNumber>()?.to_i64()
-    }
-    // WindowServer supplies the owner, number and bounds even when the title is private.
-    let windows = copy_window_info(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        0,
-    )?;
-    for p in windows.iter() {
-        let d = unsafe { Dict::wrap_under_get_rule((*p).cast()) };
-        if num(&d, "kCGWindowOwnerPID") != Some(pid as i64) || num(&d, "kCGWindowLayer") != Some(0)
-        {
-            continue;
-        }
-        let bb = d
-            .find(CFString::new("kCGWindowBounds"))?
-            .downcast::<CFDictionary>()?;
-        let b = unsafe { Dict::wrap_under_get_rule(bb.as_concrete_TypeRef()) };
-        if num(&b, "Width")? >= 100 && num(&b, "Height")? >= 100 {
-            let id = num(&d, "kCGWindowNumber")?;
-            return Some(Target {
-                kind: "screen_capture",
-                settings: json!({"type":1,"window":id,"show_cursor":false,"show_hidden_windows":true}),
-            });
-        }
-    }
-    None
+use anyhow::{ensure, Result};
+use serde::Serialize;
+use std::{
+    net::{Shutdown, TcpStream},
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering::SeqCst},
+        mpsc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+#[derive(Clone, Serialize, Default)]
+pub struct Stats {
+    pub codec: String,
+    pub size: [u32; 2],
+    pub backend: &'static str,
+    pub received_fps: f32,
+    pub decoded_fps: f32,
+    pub output_fps: f32,
+    pub repeats: u64,
+    pub black: u64,
+    pub drops: u64,
+    pub age_ms: u64,
 }
-#[cfg(windows)]
-fn locate(pid: u32, title: &str) -> Option<Target> {
-    use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM},
-        UI::WindowsAndMessaging::*,
+struct Picture {
+    frame: Frame,
+    size: [u32; 2],
+    backend: &'static str,
+    at: Instant,
+}
+#[derive(Default)]
+struct Latest {
+    slot: Mutex<Option<Picture>>,
+    received: AtomicU64,
+    decoded: AtomicU64,
+}
+fn decode(
+    sock: TcpStream,
+    c: &Config,
+    latest: &Latest,
+    wake: mpsc::SyncSender<()>,
+    ctl: &Controls,
+) -> Result<()> {
+    let codec = if c.codec == "h264" {
+        Codec::Avc
+    } else {
+        Codec::Hevc
     };
-    struct Lookup {
-        pid: u32,
-        title: String,
-        class: Option<String>,
-    }
-    unsafe extern "system" fn visit(h: HWND, p: LPARAM) -> i32 {
-        let ctx = &mut *(p as *mut Lookup);
-        let mut owner = 0;
-        GetWindowThreadProcessId(h, &mut owner);
-        if owner != ctx.pid || IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
-            return 1;
+    let mut input = Demuxer::new(sock, codec, cfg!(target_os = "macos"))?;
+    let mut decoder = None;
+    let mut epoch = 0;
+    let mut last = i64::MIN;
+    while !ctl.cancelled.load(SeqCst) {
+        let u = input.next()?;
+        latest.received.fetch_add(1, SeqCst);
+        if epoch != u.format.epoch {
+            epoch = u.format.epoch;
+            last = i64::MIN;
+            latest.slot.lock().unwrap().take();
+            decoder = Some(Decoder::new(&u, c.rotation, c.fps, false)?);
         }
-        let mut buf = [0u16; 512];
-        let n = GetWindowTextW(h, buf.as_mut_ptr(), 512);
-        if String::from_utf16_lossy(&buf[..n as usize]) != ctx.title {
-            return 1;
+        let d = decoder.as_mut().unwrap();
+        if let Some(frame) = d.decode(&u)? {
+            if u.pts <= last {
+                continue;
+            }
+            last = u.pts;
+            latest.decoded.fetch_add(1, SeqCst);
+            let pic = Picture {
+                frame,
+                size: u.format.size,
+                backend: d.backend(),
+                at: Instant::now(),
+            };
+            latest.slot.lock().unwrap().replace(pic);
+            let _ = wake.try_send(());
         }
-        let n = GetClassNameW(h, buf.as_mut_ptr(), 512);
-        if n > 0 {
-            ctx.class = Some(String::from_utf16_lossy(&buf[..n as usize]));
-            return 0;
-        }
-        1
     }
-    let mut ctx = Lookup {
-        pid,
-        title: title.into(),
-        class: None,
-    };
-    unsafe {
-        EnumWindows(Some(visit), &mut ctx as *mut Lookup as isize);
-    }
-    Some(Target {
-        kind: "window_capture",
-        settings: json!({"window":format!("{title}:{}:scrcpy.exe",ctx.class?),"priority":1,"method":2,"client_area":true,"cursor":false,"capture_audio":false}),
+    Ok(())
+}
+fn freshness(ms: u64) -> Result<&'static str> {
+    ensure!(ms < 2000, "VIDEO_TIMEOUT");
+    Ok(match ms {
+        750.. => "Recovering",
+        250.. => "Delayed",
+        _ => "Running",
     })
 }
-pub trait VideoSink {
-    fn start(dir: &Path, c: &Config, t: &Target, check: &dyn Fn() -> Result<()>) -> Result<Self>
-    where
-        Self: Sized;
-    fn stop(&mut self);
-    fn healthy(&mut self) -> bool;
-}
-pub struct VideoEngine {
-    child: Child,
-    pub obs: Option<ObsVirtualCamSink>,
-}
-impl VideoEngine {
-    pub fn start(dir: &Path, c: &Config, id: &str, check: &dyn Fn() -> Result<()>) -> Result<Self> {
-        ensure!(!super::obs_sink::running()?, "OBS_EXTERNAL_RUNNING");
-        let (mut v, target, title) = Self::capture(c, id, check)?;
-        v.obs = Some(ObsVirtualCamSink::start(dir, c, &target, &|| {
-            check()?;
-            ensure!(
-                locate(v.child.id(), &title).is_some_and(|t| t.settings == target.settings),
-                "捕获窗口丢失"
-            );
-            Ok(())
-        })?);
-        Ok(v)
+impl Stats {
+    pub fn state(&self) -> &'static str {
+        freshness(self.age_ms).unwrap_or("Recovering")
     }
-    fn capture(
-        c: &Config,
-        id: &str,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<(Self, Target, String)> {
-        let tool = tools::Scrcpy::discover()?;
-        let title = format!("PhoneCam-Capture-{id}");
-        let (w, h) = c.output_size.split_once('x').unwrap();
-        let mut cmd = tool.cmd(&c.serial)?;
-        cmd.args([
-            "--video-source=camera",
-            "--no-audio",
-            "--window-borderless",
-            "--window-x=0",
-            "--window-y=0",
-        ])
-        .args([
-            format!("--window-title={title}"),
-            format!("--camera-id={}", c.camera_id),
-            format!("--camera-size={}", c.capture_size),
-            format!("--camera-fps={}", c.fps),
-            format!("--video-codec={}", c.codec),
-            format!("--video-bit-rate={}M", c.bitrate),
-            format!("--window-width={w}"),
-            format!("--window-height={h}"),
-            format!(
-                "--capture-orientation={}{}",
-                if c.mirror { "flip" } else { "" },
-                c.rotation
-            ),
-        ]);
-        if c.zoom != 1. {
-            cmd.arg(format!("--camera-zoom={}", c.zoom));
-        }
-        check()?;
-        let mut v = Self {
-            child: cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?,
-            obs: None,
-        };
-        for _ in 0..150 {
-            check()?;
-            ensure!(
-                v.child.try_wait()?.is_none(),
-                "相机采集失败，请检查镜头、编码和分辨率"
-            );
-            if let Some(target) = locate(v.child.id(), &title) {
-                return Ok((v, target, title));
+}
+pub fn run(
+    dir: &Path,
+    c: &Config,
+    ctl: &Controls,
+    stats: &Mutex<Option<Stats>>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<()> {
+    video::probe()?;
+    let remote = Remote::open(dir, c, Kind::Video, check)?;
+    let sock = remote.socket.as_ref().unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(8)))?;
+    let reader = sock.try_clone()?;
+    let latest = Latest::default();
+    let (tx, rx) = mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            let result = decode(reader, c, &latest, tx, ctl);
+            ctl.video_ended.store(true, SeqCst);
+            result
+        });
+        let mut sink: Option<Sink> = None;
+        let result = (|| -> Result<()> {
+            let mut picture = None;
+            let black = Frame::black()?;
+            let mut metrics = Stats {
+                codec: c.codec.clone(),
+                ..Stats::default()
+            };
+            let start = Instant::now();
+            let mut rate = start;
+            let mut tick = start;
+            let mut dark = start;
+            let mut last = None;
+            let mut new = false;
+            let mut sent = 0;
+            let mut prev_state = "";
+            loop {
+                check()?;
+                if handle.is_finished() {
+                    break;
+                }
+                let now = Instant::now();
+                if let Some(pic) = latest.slot.lock().unwrap().take() {
+                    metrics.backend = pic.backend;
+                    metrics.size = pic.size;
+                    last = Some(pic.at);
+                    picture = Some(pic.frame);
+                    new = true;
+                }
+                if let Some(at) = last {
+                    let age = at.elapsed().as_millis() as u64;
+                    let state = freshness(age)?;
+                    metrics.age_ms = age;
+                    if age >= 750 {
+                        picture = None;
+                        new = false;
+                    }
+                    if ctl.audio_ready.load(SeqCst) && sink.is_none() && new && age < 250 {
+                        check()?;
+                        sink = Some(Sink::open(c.fps, false)?);
+                        tick = now;
+                    }
+                    if let Some(s) = sink.as_mut() {
+                        let is_black = picture.is_none();
+                        let due = if cfg!(windows) {
+                            now >= tick
+                        } else if is_black {
+                            now >= dark
+                        } else {
+                            new
+                        };
+                        if due {
+                            check()?;
+                            if s.push(picture.as_ref().unwrap_or(&black))? {
+                                if is_black {
+                                    metrics.black += 1
+                                } else if new {
+                                    sent += 1
+                                } else {
+                                    metrics.repeats += 1
+                                }
+                            } else {
+                                metrics.drops += 1
+                            }
+                            new = false;
+                            if cfg!(windows) {
+                                let step = Duration::from_nanos(1_000_000_000 / 30);
+                                tick += step;
+                                if tick <= now {
+                                    tick = now + step;
+                                }
+                            } else if is_black {
+                                dark = now + Duration::from_millis(67);
+                            }
+                        }
+                        if s.healthy()? && !is_black {
+                            ctl.video_ready.store(true, SeqCst);
+                        }
+                    }
+                    let dt = rate.elapsed().as_secs_f32();
+                    if dt >= 1. || prev_state != state {
+                        if dt >= 1. {
+                            metrics.received_fps = latest.received.swap(0, SeqCst) as f32 / dt;
+                            metrics.decoded_fps = latest.decoded.swap(0, SeqCst) as f32 / dt;
+                            metrics.output_fps = sent as f32 / dt;
+                            sent = 0;
+                            rate = now;
+                        }
+                        prev_state = state;
+                        *stats.lock().unwrap() = Some(metrics.clone());
+                    }
+                } else {
+                    ensure!(start.elapsed() < Duration::from_secs(8), "VIDEO_NO_IDR");
+                }
+                let wait = Duration::from_millis(10);
+                let wait = if cfg!(windows) && sink.is_some() {
+                    wait.min(tick.saturating_duration_since(Instant::now()))
+                } else {
+                    wait
+                };
+                if let Err(mpsc::RecvTimeoutError::Disconnected) = rx.recv_timeout(wait) {
+                    break;
+                }
             }
-            thread::sleep(Duration::from_millis(100));
-        }
-        anyhow::bail!("未找到 scrcpy 可见窗口")
-    }
-    pub fn healthy(&mut self) -> bool {
-        self.child.try_wait().is_ok_and(|x| x.is_none())
-            && self.obs.as_mut().is_some_and(VideoSink::healthy)
-    }
-}
-impl Drop for VideoEngine {
-    fn drop(&mut self) {
-        if let Some(mut obs) = self.obs.take() {
-            obs.stop();
-        }
-        tools::terminate(&mut self.child)
-    }
+            Ok(())
+        })();
+        // Close the audio gate before waiting on the native writer, decoder or remote cleanup.
+        ctl.video_ended.store(true, SeqCst);
+        ctl.hold.store(true, SeqCst);
+        let _ = sock.shutdown(Shutdown::Both);
+        let closed = sink.as_mut().map_or(Ok(()), Sink::close);
+        let decoded = handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("VIDEO_DECODE_FAILED")));
+        result.and(closed).and(decoded)
+    })
 }
 #[test]
-#[ignore = "opens a visible camera preview on an authorized Android device"]
-fn phone_camera() {
-    let cfg = Config {
-        serial: std::env::var("PHONECAM_TEST_SERIAL").unwrap(),
-        ..Config::default()
-    };
-    let (mut v, t, _) = VideoEngine::capture(&cfg, "windowtest", &|| Ok(())).unwrap();
-    thread::sleep(Duration::from_millis(750));
-    assert!(v.child.try_wait().unwrap().is_none());
-    println!("visible {} target found", t.kind);
+fn watchdog_never_credits_repeats() {
+    for (ms, want) in [
+        (0, "Running"),
+        (249, "Running"),
+        (250, "Delayed"),
+        (749, "Delayed"),
+        (750, "Recovering"),
+        (1999, "Recovering"),
+    ] {
+        assert_eq!(freshness(ms).unwrap(), want);
+    }
+    assert!(freshness(2000).is_err());
 }

@@ -1,6 +1,11 @@
 use super::{
-    adb, audio_engine::AudioEngine, config::Config, device, dsp::Controls, tools,
-    video_engine::VideoEngine,
+    adb,
+    audio_engine::AudioEngine,
+    config::Config,
+    device,
+    dsp::Controls,
+    tools,
+    video_engine::{self, Stats},
 };
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
@@ -33,37 +38,33 @@ pub struct Snapshot {
     pub video_state: &'static str,
     pub audio_state: &'static str,
     pub muted: bool,
-    pub obs_source_size: Option<[u64; 2]>,
+    pub video_stats: Option<Stats>,
     pub error_code: String,
     pub error_message: String,
 }
 impl Snapshot {
-    fn started(&mut self, ctl: &Controls, size: Option<[u64; 2]>) {
-        // Only initialization and teardown hold the audio output. OBS confirmation is video-only.
-        self.phase = "Running";
-        self.obs_source_size = size;
-        if self.mode != Some(Mode::MicOnly) {
-            self.video_state = if size.is_some() {
-                "Running"
-            } else {
-                "ManualActionRequired"
-            };
+    fn commit(&mut self, ctl: &Controls, id: &str) -> bool {
+        if self.phase != "Starting"
+            || self.session_id != id
+            || ctl.cancelled.load(SeqCst)
+            || ctl.failed.load(SeqCst)
+            || ctl.video_ended.load(SeqCst)
+            || !ctl.audio_ready.load(SeqCst)
+            || !ctl.video_ready.load(SeqCst)
+        {
+            return false;
         }
-        ctl.hold.store(false, SeqCst);
+        self.phase = "Running";
+        if self.mode != Some(Mode::MicOnly) {
+            self.video_state = "Running";
+        }
+        if self.mode != Some(Mode::VideoOnly) {
+            self.audio_state = "Running";
+            ctl.hold.store(false, SeqCst);
+        }
         self.muted = ctl.muted();
+        true
     }
-
-    fn confirm_video(&mut self, id: &str) -> Result<()> {
-        ensure!(
-            self.session_id == id
-                && self.phase == "Running"
-                && self.video_state == "ManualActionRequired",
-            "会话已变化"
-        );
-        self.video_state = "Running";
-        Ok(())
-    }
-
     fn new(mode: Option<Mode>) -> Self {
         Self {
             phase: "Idle",
@@ -73,7 +74,7 @@ impl Snapshot {
             video_state: "Inactive",
             audio_state: "Inactive",
             muted: false,
-            obs_source_size: None,
+            video_stats: None,
             error_code: String::new(),
             error_message: String::new(),
         }
@@ -95,6 +96,7 @@ enum Job {
 }
 pub struct SessionManager {
     inner: Mutex<State>,
+    cameras: Mutex<std::collections::HashMap<String, Vec<String>>>,
     tx: mpsc::Sender<Job>,
     app: AppHandle,
     dir: PathBuf,
@@ -108,6 +110,7 @@ impl SessionManager {
         let (tx, rx) = mpsc::channel();
         let (end, done) = mpsc::channel();
         let s = Arc::new(Self {
+            cameras: Mutex::default(),
             inner: Mutex::new(State {
                 generation: 0,
                 snap: Snapshot::new(None),
@@ -196,6 +199,7 @@ impl SessionManager {
             "请等待设备操作完成"
         );
         ensure!(mode.is_none() || !serial.is_empty(), "请先在主窗口选择设备");
+        s.ctl.cancelled.store(true, SeqCst);
         s.ctl.hold.store(true, SeqCst);
         s.generation += 1;
         let mut cfg = s.cfg.clone();
@@ -245,14 +249,19 @@ impl SessionManager {
         self.publish(snap);
         Ok(())
     }
-    pub fn confirm(&self, id: String) -> Result<()> {
-        let mut s = self.inner.lock().unwrap();
-        s.snap.confirm_video(&id)?;
-        s.snap.revision += 1;
-        let snap = s.snap.clone();
-        drop(s);
-        self.publish(snap);
-        Ok(())
+    pub fn cameras(&self, serial: &str) -> Result<Vec<String>> {
+        let mut cache = self.cameras.lock().unwrap();
+        if let Some(c) = cache.get(serial) {
+            return Ok(c.clone());
+        }
+        let g = {
+            let s = self.inner.lock().unwrap();
+            ensure!(matches!(s.snap.phase, "Idle" | "Error"), "请先停止会话");
+            s.generation
+        };
+        let list = device::cameras(&self.dir, serial, &|| self.check(g))?;
+        cache.insert(serial.into(), list.clone());
+        Ok(list)
     }
     pub fn maintenance<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
         {
@@ -273,7 +282,9 @@ impl SessionManager {
         if self.exiting.swap(true, SeqCst) {
             return;
         }
-        self.inner.lock().unwrap().ctl.hold.store(true, SeqCst);
+        let ctl = self.inner.lock().unwrap().ctl.clone();
+        ctl.hold.store(true, SeqCst);
+        ctl.cancelled.store(true, SeqCst);
         let _ = self.tx.send(Job::Quit);
         let rx = self.done.lock().unwrap().take();
         if let Some(rx) = rx {
@@ -294,7 +305,10 @@ impl SessionManager {
                 }
                 Ok(Job::Recover(online)) => {
                     if active.is_none() {
-                        adb::recover(&self.dir, &online)
+                        if let Ok(mut cache) = self.cameras.try_lock() {
+                            cache.retain(|serial, _| online.contains(serial));
+                            adb::recover(&self.dir, &online);
+                        }
                     }
                 }
                 Ok(Job::Screen(serial)) => {
@@ -328,34 +342,43 @@ impl SessionManager {
                         continue;
                     };
                     self.log("正在建立设备连接");
-                    match self.start(g, mode, &c, ctl, id) {
-                        Ok(session) => active = Some(session),
-                        Err(e) => self.fail(g, e.to_string()),
+                    drop(self.cameras.lock().unwrap());
+                    if self.check(g).is_ok() {
+                        active = Some(Session::start(g, mode, *c, ctl, id, self.dir.clone()));
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             if let Some(s) = active.as_mut() {
-                if last.elapsed() >= Duration::from_millis(50) {
+                if last.elapsed() >= Duration::from_millis(40) {
                     last = Instant::now();
-                    if let Some(a) = &s.audio {
-                        if self.visible.load(Relaxed) {
-                            let _ = self.app.emit("audio-level", a.ctl.level());
-                        }
+                    if self.visible.load(Relaxed) && s.mode != Mode::VideoOnly {
+                        let _ = self.app.emit("audio-level", s.ctl.level());
                     }
-                    if s.audio.as_ref().is_some_and(|a| a.ctl.failed.load(Relaxed))
-                        || s.video.as_mut().is_some_and(|v| !v.healthy())
-                    {
+                    if let Some(e) = s.error() {
                         let g = s.g;
-                        if let Some(a) = &s.audio {
-                            a.ctl.hold.store(true, SeqCst);
-                        }
+                        s.cancel();
                         self.update(g, |s| {
                             s.phase = "Stopping";
                             s.muted = true;
                         });
                         drop(active.take());
-                        self.fail(g, "音视频连接已中断，会话已停止".into());
+                        self.fail(g, e);
+                    } else if s.ctl.audio_ready.load(SeqCst) && s.ctl.video_ready.load(SeqCst) {
+                        let stats = s.stats.lock().unwrap().take();
+                        if !s.running || stats.is_some() {
+                            self.update(s.g, |snap| {
+                                if !s.running {
+                                    s.running = snap.commit(&s.ctl, &s.id);
+                                }
+                                if let Some(v) = stats {
+                                    if s.running {
+                                        snap.video_state = v.state();
+                                        snap.video_stats = Some(v);
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             }
@@ -381,100 +404,159 @@ impl SessionManager {
             s.audio_state = "Inactive";
             s.video_state = "Inactive";
             s.muted = true;
-            s.error_code = if error.starts_with("OBS_") {
-                error.clone()
-            } else {
-                "SESSION_FAILED".into()
-            };
+            s.video_stats = None;
+            s.error_code = error
+                .split_whitespace()
+                .next()
+                .unwrap_or("SESSION_FAILED")
+                .to_owned();
             s.error_message = error;
         })
-    }
-    fn start(
-        &self,
-        g: u64,
-        mode: Mode,
-        c: &Config,
-        ctl: Arc<Controls>,
-        id: String,
-    ) -> Result<Session> {
-        let check = || {
-            self.check(g)?;
-            ensure!(!ctl.failed.load(Relaxed), "音频已断开");
-            Ok(())
-        };
-        let mut session = Session {
-            g,
-            audio: None,
-            video: None,
-        };
-        if mode != Mode::VideoOnly {
-            session.audio = Some(AudioEngine::start(&self.dir, c, ctl.clone(), &check)?);
-            check()?;
-            self.update(g, |s| s.audio_state = "Running");
-        }
-        let mut manual = false;
-        let mut size = None;
-        if mode != Mode::MicOnly {
-            let v = VideoEngine::start(&self.dir, c, &id, &check)?;
-            size = v.obs.as_ref().and_then(|o| o.size);
-            manual = size.is_none();
-            session.video = Some(v);
-        }
-        check()?;
-        ensure!(!ctl.failed.load(Relaxed), "音频已断开");
-        self.update(g, |s| s.started(&ctl, size));
-        if c.obs_tray && size.is_some() && self.check(g).is_ok() {
-            crate::show(&self.app);
-        }
-        self.log(if manual {
-            "视频待确认，请在 OBS 中核实画面并启动虚拟摄像机"
-        } else {
-            "会话已启动"
-        });
-        Ok(session)
     }
 }
 struct Session {
     g: u64,
-    audio: Option<AudioEngine>,
-    video: Option<VideoEngine>,
+    id: String,
+    mode: Mode,
+    ctl: Arc<Controls>,
+    tasks: Vec<thread::JoinHandle<()>>,
+    failures: mpsc::Receiver<String>,
+    stats: Arc<Mutex<Option<Stats>>>,
+    start: Instant,
+    running: bool,
 }
-
+impl Session {
+    fn start(g: u64, mode: Mode, c: Config, ctl: Arc<Controls>, id: String, dir: PathBuf) -> Self {
+        let (tx, failures) = mpsc::channel();
+        let stats = Arc::new(Mutex::new(None));
+        let mut tasks = vec![];
+        ctl.audio_ready.store(mode == Mode::VideoOnly, SeqCst);
+        ctl.video_ready.store(mode == Mode::MicOnly, SeqCst);
+        for audio in [true, false] {
+            if (audio && mode == Mode::VideoOnly) || (!audio && mode == Mode::MicOnly) {
+                continue;
+            }
+            let ctl = ctl.clone();
+            let tx = tx.clone();
+            let stats = stats.clone();
+            let c = c.clone();
+            let dir = dir.clone();
+            tasks.push(thread::spawn(move || {
+                let check = || {
+                    ensure!(!ctl.cancelled.load(SeqCst), "CANCELLED");
+                    ensure!(!ctl.failed.load(SeqCst), "AUDIO_DISCONNECTED");
+                    Ok(())
+                };
+                let run = || -> Result<()> {
+                    if audio {
+                        let _engine = AudioEngine::start(&dir, &c, ctl.clone(), &check)?;
+                        loop {
+                            check()?;
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                    } else {
+                        video_engine::run(&dir, &c, &ctl, &stats, &check)
+                    }
+                };
+                let result = run();
+                if !ctl.cancelled.load(SeqCst) {
+                    ctl.hold.store(true, SeqCst);
+                    let msg = result
+                        .err()
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "VIDEO_DISCONNECTED".into());
+                    let _ = tx.send(msg);
+                }
+            }));
+        }
+        Self {
+            g,
+            id,
+            mode,
+            ctl,
+            tasks,
+            failures,
+            stats,
+            start: Instant::now(),
+            running: false,
+        }
+    }
+    fn error(&self) -> Option<String> {
+        if let Ok(e) = self.failures.try_recv() {
+            return Some(e);
+        }
+        if self.ctl.failed.load(SeqCst) {
+            return Some("AUDIO_DISCONNECTED".into());
+        }
+        if !self.running && self.start.elapsed() > Duration::from_secs(35) {
+            return Some("REMOTE_START_FAILED".into());
+        }
+        if self.tasks.iter().any(|t| t.is_finished()) {
+            return Some(
+                self.failures
+                    .try_recv()
+                    .unwrap_or_else(|_| "SESSION_FAILED".into()),
+            );
+        }
+        None
+    }
+    fn cancel(&self) {
+        self.ctl.hold.store(true, SeqCst);
+        self.ctl.cancelled.store(true, SeqCst);
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel();
+        for t in self.tasks.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    fn manual_video_does_not_gate_audio_or_change_mute_preference() {
-        for muted in [false, true] {
+    fn both_commits_only_after_audio_and_first_video_ack() {
+        for reverse in [true, false] {
             let ctl = Controls::default();
             ctl.hold.store(true, SeqCst);
-            ctl.set(muted, 1., -60.);
-            assert!(ctl.muted());
             let mut snap = Snapshot::new(Some(Mode::Both));
-            snap.audio_state = "Running";
-            snap.started(&ctl, None);
-            assert_eq!(snap.video_state, "ManualActionRequired");
-            assert_eq!(snap.audio_state, "Running");
-            assert_eq!(snap.muted, muted);
-            assert_eq!(ctl.muted(), muted);
-            ctl.set(!muted, 1., -60.);
-            snap.muted = ctl.muted();
-            assert!(snap.confirm_video("stale").is_err());
-            snap.confirm_video(&snap.session_id.clone()).unwrap();
-            assert_eq!(snap.video_state, "Running");
-            assert_eq!(snap.muted, !muted);
-            assert_eq!(ctl.muted(), !muted);
+            snap.phase = "Starting";
+            let id = snap.session_id.clone();
+            ctl.audio_ready.store(reverse, SeqCst);
+            ctl.video_ready.store(!reverse, SeqCst);
+            assert!(!snap.commit(&ctl, &id));
+            assert!(ctl.muted());
+            ctl.audio_ready.store(true, SeqCst);
+            ctl.video_ready.store(true, SeqCst);
+            assert!(!snap.commit(&ctl, "old"));
+            assert!(ctl.muted());
+            ctl.set(reverse, 1., -60.);
+            assert!(snap.commit(&ctl, &id));
+            assert_eq!(snap.muted, reverse);
+            assert_eq!((snap.video_state, snap.audio_state), ("Running", "Running"));
         }
     }
-
     #[test]
-    fn stopping_rejects_late_confirmation() {
+    fn cancellation_or_failure_never_unmutes() {
+        let ctl = Controls::default();
+        ctl.hold.store(true, SeqCst);
         let mut snap = Snapshot::new(Some(Mode::Both));
-        snap.phase = "Stopping";
-        snap.video_state = "ManualActionRequired";
-        snap.muted = true;
-        assert!(snap.confirm_video(&snap.session_id.clone()).is_err());
-        assert!(snap.muted);
+        snap.phase = "Starting";
+        let id = snap.session_id.clone();
+        ctl.audio_ready.store(true, SeqCst);
+        ctl.video_ready.store(true, SeqCst);
+        ctl.cancelled.store(true, SeqCst);
+        assert!(!snap.commit(&ctl, &id));
+        ctl.cancelled.store(false, SeqCst);
+        ctl.failed.store(true, SeqCst);
+        assert!(!snap.commit(&ctl, &id));
+        ctl.failed.store(false, SeqCst);
+        ctl.video_ended.store(true, SeqCst);
+        assert!(!snap.commit(&ctl, &id));
+        // Even a concurrent late readiness store cannot override a terminal failure.
+        ctl.hold.store(false, SeqCst);
+        assert!(ctl.muted());
     }
 }
