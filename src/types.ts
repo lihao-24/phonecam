@@ -1,5 +1,6 @@
 export type Mode = "MicOnly" | "VideoOnly" | "Both";
 export interface Config {
+  schema: number;
   serial: string;
   wifi: Record<string, string>;
   source: string;
@@ -9,15 +10,12 @@ export interface Config {
   muted: boolean;
   camera_id: string;
   capture_size: string;
-  output_size: string;
   fps: number;
   codec: string;
   bitrate: number;
   rotation: number;
   mirror: boolean;
   zoom: number;
-  obs_tray: boolean;
-  portable: string;
 }
 export interface Device {
   serial: string;
@@ -36,7 +34,19 @@ export interface Snapshot {
   audio_state: string;
   muted: boolean;
   error_message: string;
-  obs_source_size: [number, number] | null;
+  error_code: string;
+  video_stats: {
+    codec: string;
+    size: [number, number];
+    backend: string;
+    received_fps: number;
+    decoded_fps: number;
+    output_fps: number;
+    age_ms: number;
+    repeats: number;
+    black: number;
+    drops: number;
+  } | null;
 }
 export interface Check {
   name: string;

@@ -38,7 +38,7 @@ import "./style.css";
 
 const modes = [
   ["MicOnly", "游戏纯开麦", "仅传输手机麦克风", Mic],
-  ["VideoOnly", "超清摄像头", "通过 OBS 输出视频", Video],
+  ["VideoOnly", "超清摄像头", "直出 1080p 虚拟摄像头", Video],
   ["Both", "音视频全开", "同步启动两条通道", Radio],
 ] as const;
 const phases: Record<string, string> = {
@@ -51,9 +51,22 @@ const phases: Record<string, string> = {
 const sizes = ["3840x2160", "1920x1080", "1280x720"];
 const labels = ["4K · 3840 × 2160", "1080p · 1920 × 1080", "720p · 1280 × 720"];
 const errorText: Record<string, string> = {
-  OBS_EXTERNAL_RUNNING: "检测到外部 OBS，请先关闭该实例。",
-  OBS_CONFLICT_UNMANAGED_PROFILE:
-    "OBS 同名配置或场景归属不明，已取消操作并保留原文件。",
+  VCAM_BUSY: "虚拟摄像头被占用，请停止其他输出并退出 OBS。",
+  VCAM_MISSING: "未发现虚拟摄像头驱动，请打开环境体检。",
+  VCAM_INCOMPATIBLE: "相机扩展格式不兼容，请检查驱动版本。",
+  VCAM_ACCESS_DENIED: "无法访问虚拟摄像头，请检查系统权限。",
+  VCAM_SINK_STALLED: "虚拟摄像头未及时接收画面，请重新启动会话。",
+  VIDEO_HANDSHAKE: "未收到视频握手，请检查镜头是否被占用。",
+  VIDEO_NO_IDR: "未收到可解码的关键帧，请切换至 H.264 或降低分辨率。",
+  VIDEO_FORMAT_UNSUPPORTED: "当前视频格式不受支持，请选用 1080p 30 fps。",
+  VIDEO_DECODER_UNAVAILABLE: "解码器不可用，请检查媒体组件或改用 H.264。",
+  VIDEO_DECODE_FAILED: "视频解码失败，请降低分辨率或切换编码。",
+  VIDEO_DISCONNECTED: "手机视频连接已断开，会话已停止。",
+  AUDIO_DISCONNECTED: "音频连接已断开，会话已停止。",
+  VIDEO_TIMEOUT: "超过 2 秒未收到新画面，会话已停止。",
+  SERVER_MISSING: "缺少 scrcpy-server 5.1，请查看环境体检。",
+  SERVER_HASH_MISMATCH: "服务端文件与官方 5.1 不一致。",
+  REMOTE_START_FAILED: "手机服务启动失败，请检查调试授权、相机和麦克风。",
 };
 function OutputMeter({ active }: { active: boolean }) {
   const [level, set] = useState<Level>();
@@ -100,6 +113,7 @@ function OutputMeter({ active }: { active: boolean }) {
 }
 function App() {
   const [cfg, setCfg] = useState<Config>(),
+    [windows, setWindows] = useState(navigator.userAgent.includes("Windows")),
     [devices, setDevices] = useState<Device[]>([]),
     [state, setState] = useState<Snapshot>(),
     [cams, setCams] = useState<string[]>([]),
@@ -146,6 +160,7 @@ function App() {
     ];
     void invoke<Config>("get_config").then(setCfg).catch(fail);
     void invoke<Snapshot>("get_session_state").then(receive).catch(fail);
+    void invoke<boolean>("windows_host").then(setWindows).catch(fail);
     void refresh();
     const visibility = () =>
       void invoke("set_window_visible", { visible: !document.hidden });
@@ -158,7 +173,7 @@ function App() {
   const online = devices.filter((d) => d.status === "device");
   const device = online.find((d) => d.serial === cfg?.serial);
   const idle = state?.phase === "Idle" || state?.phase === "Error";
-  const manual = state?.video_state === "ManualActionRequired";
+  const video = state?.video_stats;
   const active = state?.audio_state === "Running";
   function save(delta: Partial<Config>) {
     if (!cfg) return;
@@ -180,24 +195,28 @@ function App() {
     if (cfg && !cfg.serial && online.length === 1)
       save({ serial: online[0].serial });
   }, [cfg?.serial, devices]);
+  const cameraRequest = useRef(0);
+  useEffect(() => setCams([]), [device?.serial]);
   useEffect(() => {
-    let valid = true;
-    setCams([]);
-    if (!device) {
-      setLoadingCam(false);
-      return;
-    }
+    cameraRequest.current++;
+    setLoadingCam(false);
+  }, [device?.serial, idle]);
+  const loadCameras = async () => {
+    if (!device || !idle || loadingCam || cams.length) return;
+    const id = ++cameraRequest.current;
     setLoadingCam(true);
-    invoke<string[]>("list_cameras", { serial: device.serial })
-      .then((a) => {
-        if (valid) setCams(a);
-      })
-      .catch((e) => valid && fail(e))
-      .finally(() => valid && setLoadingCam(false));
-    return () => {
-      valid = false;
-    };
-  }, [device?.serial]);
+    try {
+      const list = await invoke<string[]>("list_cameras", {
+        serial: device.serial,
+      });
+      if (id === cameraRequest.current) setCams(list);
+    } catch (e) {
+      if (id === cameraRequest.current && !String(e).includes("CANCELLED"))
+        fail(e);
+    } finally {
+      if (id === cameraRequest.current) setLoadingCam(false);
+    }
+  };
   const join = async (usb: boolean) => {
     if (!cfg) return;
     setBusy(true);
@@ -231,19 +250,16 @@ function App() {
   const zoom = cams
     .find((c) => c.startsWith(cfg.camera_id + " "))
     ?.match(/zoom-range=\[([\d.]+), ([\d.]+)\]/);
-  const min = Number(zoom?.[1] ?? 1),
-    max = Number(zoom?.[2] ?? 1);
-  const message =
-    error || errorText[state.error_message] || state.error_message;
+  const min = Number(zoom?.[1] ?? cfg.zoom),
+    max = Number(zoom?.[2] ?? cfg.zoom);
+  const message = error || errorText[state.error_code] || state.error_message;
   return (
     <main>
       <header className="row">
         <div className="flex items-center gap-2">
           <img width={36} src={logo} />
           <h1>PhoneCam</h1>
-          <span className={"badge " + (manual ? "waiting" : state.phase)}>
-            {manual ? "视频待确认" : phases[state.phase]}
-          </span>
+          <span className={"badge " + state.phase}>{phases[state.phase]}</span>
         </div>
         <button
           onClick={() => {
@@ -357,27 +373,6 @@ function App() {
         ))}
       </div>
       {message && <p role="alert">{message}</p>}
-      {manual && (
-        <section className="manual row">
-          <div>
-            <b>
-              视频待确认：请在 OBS 中核实画面并手动点击「启动虚拟摄像机」，确认后点右侧完成
-              {active && (cfg.muted ? "（麦克风已静音）" : "（麦克风已正常工作）")}
-            </b>
-            <small>
-              如需全自动开播，可在 OBS 中开启带密码的 WebSocket。
-              {cfg.obs_tray && "若未看到 OBS 窗口，请从系统托盘打开。"}
-            </small>
-          </div>
-          <button
-            onClick={() =>
-              act("confirm_manual", { sessionId: state.session_id })
-            }
-          >
-            已在 OBS 开启
-          </button>
-        </section>
-      )}
       <div className="panels">
         <section>
           <div className="row">
@@ -445,20 +440,48 @@ function App() {
               <Video />
               视频
             </h2>
-            <span className="small">
-              {state.obs_source_size?.join(" × ") ?? "OBS Virtual Camera"}
-            </span>
+            <span className="small">OBS Virtual Camera · 1920 × 1080</span>
           </div>
+          {video && (
+            <div className="video-stats">
+              <div className="row">
+                <strong>
+                  {video.codec === "h265" ? "H.265" : "H.264"} ·{" "}
+                  {video.size.join(" × ")}
+                </strong>
+                <span>{video.backend}</span>
+              </div>
+              <div className="row">
+                <span>实收 {video.received_fps.toFixed(1)} fps</span>
+                <span>解码 {video.decoded_fps.toFixed(1)} fps</span>
+                <span>直出 {video.output_fps.toFixed(1)} fps</span>
+              </div>
+              {state.video_state === "Delayed" && (
+                <b className="warn">视频延迟，正在等待新画面</b>
+              )}
+              {state.video_state === "Recovering" && (
+                <b className="warn">画面中断，已暂时切换为黑屏</b>
+              )}
+            </div>
+          )}
           <fieldset disabled={!idle} className="video">
             <label className="col-span-2">
               镜头
               <select
-                disabled={!cams.length}
+                disabled={!device}
+                onFocus={loadCameras}
+                onPointerDown={loadCameras}
                 value={cfg.camera_id}
                 onChange={(e) => save({ camera_id: e.target.value, zoom: 1 })}
               >
-                {!cams.length && (
-                  <option>{loadingCam ? "读取镜头中…" : "等待设备连接"}</option>
+                {!cams.some((c) => c.split(" ")[0] === cfg.camera_id) && (
+                  <option value={cfg.camera_id}>
+                    {loadingCam
+                      ? "读取镜头中…"
+                      : device
+                        ? `镜头 ${cfg.camera_id} · 点击选择`
+                        : "等待设备连接"}
+                  </option>
                 )}
                 {cams.map((c) => (
                   <option key={c} value={c.split(" ")[0]}>
@@ -471,30 +494,34 @@ function App() {
                 ))}
               </select>
             </label>
-            {(["capture_size", "output_size"] as const).map((k) => (
-              <label key={k}>
-                {k === "capture_size" ? "手机采集" : "窗口输出"}
-                <select
-                  value={cfg[k]}
-                  onChange={(e) => save({ [k]: e.target.value })}
-                >
-                  {sizes.map((v, i) =>
-                    k === "output_size" && i === 0 ? null : (
-                      <option value={v} key={v}>
-                        {labels[i]}
-                      </option>
-                    ),
-                  )}
-                </select>
-              </label>
-            ))}
+            <label>
+              手机采集
+              <select
+                value={cfg.capture_size}
+                onChange={(e) =>
+                  save({
+                    capture_size: e.target.value,
+                    fps:
+                      windows && e.target.value === sizes[0]
+                        ? Math.min(30, cfg.fps)
+                        : cfg.fps,
+                  })
+                }
+              >
+                {sizes.map((v, i) => (
+                  <option value={v} key={v}>
+                    {labels[i]}
+                  </option>
+                ))}
+              </select>
+            </label>
             <label>
               编码
               <select
                 value={cfg.codec}
                 onChange={(e) => save({ codec: e.target.value })}
               >
-                <option value="h265">H.265</option>
+                {!windows && <option value="h265">H.265</option>}
                 <option value="h264">H.264</option>
               </select>
             </label>
@@ -505,7 +532,13 @@ function App() {
                 onChange={(e) => save({ fps: +e.target.value })}
               >
                 {[15, 24, 30, 60].map((n) => (
-                  <option key={n} value={n}>
+                  <option
+                    key={n}
+                    value={n}
+                    disabled={
+                      windows && cfg.capture_size === sizes[0] && n > 30
+                    }
+                  >
                     {n} fps
                   </option>
                 ))}
@@ -537,6 +570,14 @@ function App() {
                 ))}
               </select>
             </label>
+            <label className="mirror">
+              <input
+                type="checkbox"
+                checked={cfg.mirror}
+                onChange={(e) => save({ mirror: e.target.checked })}
+              />
+              镜像
+            </label>
             <div className="col-span-2">
               <Slider
                 name="变焦"
@@ -548,28 +589,6 @@ function App() {
                 onChange={(zoom) => save({ zoom })}
               />
             </div>
-            <div className="flex gap-6 col-span-2">
-              <label>
-                <input
-                  type="checkbox"
-                  checked={cfg.mirror}
-                  onChange={(e) => save({ mirror: e.target.checked })}
-                />
-                镜像
-              </label>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={cfg.obs_tray}
-                  aria-describedby="obs-tray-hint"
-                  onChange={(e) => save({ obs_tray: e.target.checked })}
-                />
-                OBS 启动到托盘
-              </label>
-            </div>
-            <small id="obs-tray-hint" className="col-span-2">
-              仅在 OBS 已开启带密码的 WebSocket 时生效，方便手动开播时找到窗口。
-            </small>
           </fieldset>
         </section>
       </div>
@@ -605,16 +624,6 @@ function App() {
             <small>{x.detail}</small>
           </div>
         ))}
-        {navigator.userAgent.includes("Windows") && (
-          <label>
-            便携 OBS 根目录（留空使用标准安装）
-            <input
-              disabled={!idle}
-              value={cfg.portable}
-              onChange={(e) => save({ portable: e.target.value })}
-            />
-          </label>
-        )}
         <button disabled={busy} onClick={refresh}>
           重新检查
         </button>

@@ -155,7 +155,6 @@ small {
 .Running {
   background: #ddf6eb;
 }
-.waiting,
 .warn,
 .dot {
   color: #a25c10;
@@ -296,7 +295,6 @@ input[type="range"] {
   height: 100%;
   background: #1f9669;
 }
-.manual,
 p[role="alert"] {
   padding: 12px 16px;
   background: #fff6de;
@@ -304,8 +302,28 @@ p[role="alert"] {
   margin-top: 12px;
   border-radius: 10px;
 }
-.manual small {
-  color: #805f38;
+.video-stats {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: #eef8f3;
+  color: #18644c;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 9px;
+}
+.video-stats .row {
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+.video-stats .row + .row {
+  margin-top: 5px;
+}
+.video .mirror {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  align-self: end;
+  height: 34px;
 }
 p[role="alert"] {
   color: #9f3d2b;

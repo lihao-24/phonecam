@@ -16,7 +16,7 @@ v2.1 定稿 · 2026-12-15 · 仓库基线 `3c73f73` · Android 12+ · scrcpy-ser
 
 首版统一 1080p 画布，默认 Fit 保全画面。采集仍可选 4K / 1080p / 720p。会议应用的协商尺寸、手机请求尺寸、实际码流尺寸和写入画布是四个不同概念。码率是调优起点，弱网络优先手选 1080p30，H.264 可从 12 Mbps、H.265 从 8 Mbps 起试。保持现有手动码率控件。默认值、保活阈值、内存预算和验收目标均为设计选择，需通过下文试验校准。
 
-**证据边界**　已有独立写入 PoC 在 M4、macOS 26.3.1、未运行 OBS / scrcpy、无录屏权限时成功入队 180 帧，队列满 0 次，移除回调 180 次，开始和停止状态均为 0。这证明该环境允许第三方进程写 Sink。真实压缩流解码、长时引用归属、并发写者、会议端成像和 Windows 真机仍需分开验收。本阶段只核对源码、SDK 和本地工具，未运行 ADB、PhoneCam、真机或虚拟相机测试。
+**证据边界**　已有独立写入 PoC 在 M4、macOS 26.3.1、未运行 OBS / scrcpy、无录屏权限时成功入队 180 帧，队列满 0 次，移除回调 180 次，开始和停止状态均为 0。这证明该环境允许第三方进程写 Sink。真实压缩流解码、长时引用归属、并发写者、会议端成像和 Windows 真机仍需分开验收。设计阶段仅核对源码、SDK 和本地工具。2.0.0 实现阶段另用 4K 合成流验证解码与 CMIO，未连接手机。下文第 9 节区分已执行检查和后续验收。
 
 ## 2. 数据流与模块职责
 
@@ -37,25 +37,25 @@ SessionManager (generation, session_id, revision, cancel)
 |---|---|
 | `scrcpy_session.rs` | 从 `audio_engine.rs` 移入 `scid`、`Remote`、启动、PID、TCP、取消和回收。`open(kind, cfg, token)` 返回租约所有者及 socket，音频和视频各一份。另有短命令 `list_cameras`。 |
 | `audio_engine.rs` | 保留声卡选择、RAW 校验、reader、DSP、CPAL。音频回调只访问自身 ring 和原子量。 |
-| `video_stream.rs` | `Demuxer<R: Read>::next() → Session / Config / AccessUnit`，纯 Rust，无平台依赖。NAL 校验、参数集、时间基和方向计算可独立测试。 |
-| `video_engine.rs` | 创建读流、解码处理、按平台输出，统一监督超时和首帧确认，提供 `cancel / join / stats`。输入可注入 `Read` 和时钟，测试不初始化设备管理器。 |
+| `video_stream.rs` | `Demuxer<R: Read>::next() → Unit`，内部消费 Session / Config，返回带格式与 epoch 的 AU，纯 Rust，无平台依赖。NAL 校验、参数集、时间基和方向计算可独立测试。 |
+| `video_engine.rs` | 创建读流、解码处理、按平台输出，统一监督超时和首帧确认，通过 `Controls`、线程作用域与 `Stats` 管理取消、回收与统计。测试直接注入 `Read`，单测独立检查帧龄阈值。 |
 | `video/macos.rs` + `native/video_macos.m` | Objective-C/C 窄 ABI，封装 VT、CV、CMIO 对象与回调，Rust 只持有不透明句柄和状态码。 |
 | `video/windows.rs` + `video/obs_queue.rs` | MTA 线程持有 MF、D3D 对象。输出为有所有权的紧凑 NV12。队列布局和序列化与 Win32 映射分开。 |
-| `video/mod.rs` | `cfg` 选择具体实现。`Decoder.submit(au, epoch)`、`Sink.open / publish(frame, host_time) / close`。平台帧类型不同，禁止为了统一接口把 macOS 表面转成 Rust 字节数组。 |
+| `video/mod.rs` | `cfg` 选择具体实现。`Decoder::decode(&Unit)`、`Sink::open / push / healthy / close`。平台帧类型不同，禁止为了统一接口把 macOS 表面转成 Rust 字节数组。 |
 
 只在 macOS 用 `build.rs` 的 `cc` 编译 ARC 桥，链接 Foundation、AppKit（进程检测）、CoreMedia、CoreVideo、VideoToolbox、CoreMediaIO、IOSurface。保留 `tauri_build::build()`。Windows 优先对齐锁文件的 `windows 0.62.2`，启用 COM、MediaFoundation、D3D11、DXGI、Registry、Memory、Foundation、Security 等实际使用的 feature。原生句柄在所属线程释放，禁止跨线程裸传 COM 指针。任何 FFI 回调都不得跨 ABI 抛异常或 unwind。
 
-**背压**　压缩队列按 AU（Access Unit，一幅编码图像）计，最多 4 个且合计 ≤ 24 MiB，另限单包。配置和 session 与帧按相同顺序处理。短暂满时可取消地等待 ≤ 50 ms，持续满则标记不连续、保留最新会话和参数集、丢弃依赖帧直到下个可解 IDR，禁止随意丢一个 P 帧后继续解引用它的帧。解码输出仅保留最新完整帧，交换时只移动引用，旧帧立即释放。输出者不在锁内缩放、等待 GPU、调用驱动或发 IPC。帧计数用原子量，UI 每秒采样一次。
+**背压**　读流和解码共用专用线程，一次处理一个受大小限制的 AU，不增加压缩队列，按 TCP 背压保持参考帧顺序。写者独立运行，使用容量为 1 的唤醒通道。解码输出仅保留最新完整帧，交换时只移动引用，旧帧立即释放。输出者不在锁内缩放、等待 GPU、调用驱动或发 IPC。帧计数用原子量，UI 每秒采样一次。
 
 ## 3. 共享 scrcpy_session 与启动命令
 
 ### 3.1 工具发现与租约
 
-1. `tools::server_51()` 独立寻找服务端。显式 `SCRCPY_SERVER_PATH` 优先，错误直接报出。否则搜索应用资源或同目录 `bin/scrcpy-server`、独立工具目录、Homebrew 的 `/opt/homebrew/share/scrcpy/scrcpy-server`、`/usr/local/share/scrcpy/scrcpy-server`、已安装包的真实路径及 Windows 解压目录。允许只放官方 `scrcpy-server-v5.1`，同时支持无后缀名称。安装指引给出单文件位置和环境变量。核对现有 SHA-256 `7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739`（本机 Cellar 文件一致）。无需启动客户端探测版本。ADB 仍可单独安装。独立服务端可从官方 5.1 发布页下载，初版不在运行时自动下载。仅 `Job::Screen` 走 `ScrcpyClient::discover` 并核验 5.1。
+1. `tools::server_51()` 独立寻找服务端。显式 `SCRCPY_SERVER_PATH` 优先，错误直接报出。否则搜索应用资源或同目录 `bin/scrcpy-server`、独立工具目录、Homebrew 的 `/opt/homebrew/share/scrcpy/scrcpy-server`、`/usr/local/share/scrcpy/scrcpy-server`、已安装包的真实路径及 Windows 解压目录。允许只放官方 `scrcpy-server-v5.1`，同时支持无后缀名称。安装指引给出单文件位置和环境变量。核对现有 SHA-256 `7adb82c9634e015df3b34d7eef44a2a0fde4cd2a5d302a886e438e47f15c1739`（本机 Cellar 文件一致）。无需启动客户端探测版本。ADB 仍可单独安装。独立服务端可从官方 5.1 发布页下载，初版不在运行时自动下载。仅 `Job::Screen` 走 `Scrcpy::discover` 并核验 5.1。
 2. 每路独占 `Lease {serial, scid, pid, port}`。随机非零正 31 位整数，八位小写十六进制，最高位 0–7。原子保留未被活动集合及 `pending_cleanup` 使用的 ID，碰撞重选。`adb -s <serial>` 必须显式选定设备。保持 macOS `ADB_LIBUSB=1` 与 Windows 隐藏控制台。禁止自动切无线、重置 ADB、杀其他客户端、全量删除 forward。
-3. 先落盘租约，再 push 独立 `/data/local/tmp/phonecam-server-<scid>.jar`，再 `forward tcp:0 localabstract:scrcpy_<scid>`，保存实际端口。`shell` 先回显 `PHONECAM_PID=$$` 再 `exec`，校验 PID > 1 并立即保存。每个有副作用的步骤先登记结果再检查取消。stdout/stderr 持续限量排空，屏蔽序列号、地址和原始内容。仅在 loopback 连接尚未收到 dummy 时重试短暂拒绝或空 EOF。收到协议字节后禁止盲重连。
+3. 先落盘租约，再 push 独立 `/data/local/tmp/phonecam-server-<scid>.jar`，再 `forward tcp:0 localabstract:scrcpy_<scid>`，保存实际端口。`shell` 先将 PID 写入本路 JAR 同名 `.pid` 文件，再回显 `PHONECAM_PID=$$` 再 `exec`，校验 PID > 1 并立即保存。每个有副作用的步骤先登记结果再检查取消。stdout/stderr 持续限量排空，屏蔽序列号、地址和原始内容。仅在 loopback 连接尚未收到 dummy 时重试短暂拒绝或空 EOF。收到协议字节后禁止盲重连。
 4. 沿用 push 12 s、普通 ADB 6 s、PID 4 s、连接 5 s 的上限，检查分片 ≤ 100 ms。子进程用可取消等待并回收，TCP 读超时保留部分头和载荷进度，取消通过克隆 socket 的 `shutdown(Both)` 唤醒。视频收到 dummy 后 8 s 内必须准备好首个可发布帧。超时、错误、用户停止和退出走同一幂等回收。
-5. 停发、关 socket、等待本路 shell 自退（最多 1.5 s）。只在对应设备 `/proc/<pid>/cmdline` 中按 NUL 分隔精确匹配 Server 类和完整 `scid=...` 参数后对该 PID 发 TERM，复查并防 PID 复用。仅移除精确匹配 serial、端口和 abstract 名的 forward 及自有 JAR。端口尚未落盘时按唯一 serial + abstract 反查。PID 未知时只接受唯一匹配的进程，无法证明归属则保留待清理记录，不猜 PID。某步失败仍尝试其余独立步骤，最后回收本地 child 和管道线程。离线时保留租约，`recover` 只在无启动、无活动、无清理、无枚举占用且设备在线时执行，不与新租约竞争。兼容 v1 租约格式。
+5. 停发、关 socket、等待本路 shell 自退（最多 250 ms，之后远端清理命令共享 3 s 预算）。只在对应设备 `/proc/<pid>/cmdline` 中按 NUL 分隔精确匹配 Server 类和完整 `scid=...` 参数后对该 PID 发 TERM，复查并防 PID 复用。仅移除精确匹配 serial、端口和 abstract 名的 forward 及自有 JAR。端口尚未落盘时按唯一 serial + abstract 反查。PID 未知时只用对应 `.pid` 提供的候选，仍须验证两个参数，无法证明归属则保留待清理记录，不猜 PID。某步失败仍尝试其余独立步骤，最后回收本地 child 和管道线程。离线时保留租约，`recover` 只在无启动、无活动、无清理、无枚举占用且设备在线时执行，不与新租约竞争。兼容 v1 租约格式。
 
 ### 3.2 精确参数
 
@@ -75,7 +75,7 @@ video_codec_options=frame-rate=30,i-frame-interval=1 downsize_on_error=false
 - 例为 Mac 默认。Windows 改 `video_codec=h264 video_bit_rate=30000000`。`video_bit_rate` 是十进制 bps，以 Mbps 乘 1,000,000 并检查溢出。`camera_size` 是 `宽x高`，`camera_fps` 指定相机 AE 目标范围，用户可选 15/24/30/60，需镜头支持。Windows 4K 首版限制 ≤ 30 fps，超限提示降档，避免超出 H.264 Level 5.1。`camera_zoom` 缺省 1，可传有限十进制浮点。显式尺寸失败不暗降。`raw_stream=true` 会关掉所需元数据，禁止使用。
 - `SurfaceEncoder` 默认编码器 `frame-rate=60`、I 帧间隔 10 s、请求 limited range，可在 100 ms 无新帧时重复。`CodecOption` 默认解析 int，首版用上例覆盖编码器帧率为所选 fps、请求 1 s GOP，避免长时间等 IDR。厂商未必遵守，实际按码流判断。`control=false` 没有请求新关键帧的控制通道。
 - 音频保持 `video=false audio=true audio_source=<source> audio_codec=raw control=false tunnel_forward=true send_dummy_byte=true send_device_meta=false send_stream_meta=true send_frame_meta=false cleanup=false`，独立 dummy 后 `00 72 61 77` 再接 PCM，禁止套用视频 session 头。
-- `device::cameras` 目前调用桌面 `--list-cameras`，且前端会在设备变化时自动调用。改为复用独立 JAR 和短租约执行 `Server 5.1 scid=<scid> cleanup=false list_cameras=true`，可选 `list_camera_sizes=true`。`Server.main` 在开 socket 前输出并退出，无 forward、无采集。保留 `--camera-id=` 行解析。改为用户打开镜头选项时按需查询，按设备缓存，启动时取消并回收旧查询，失败可手填 ID。后台轮询不得触发相机枚举。
+- `device::cameras` 复用独立 JAR 和短租约执行 `Server 5.1 scid=<scid> cleanup=false list_cameras=true`，可选 `list_camera_sizes=true`。`Server.main` 在开 socket 前输出并退出，无 forward、无采集。保留 `--camera-id=` 行解析。改为用户打开镜头选项时按需查询，按设备缓存，启动时取消并回收旧查询，失败保留已配置 ID。后台轮询不得触发相机枚举。
 
 ## 4. 线协议与解码输入
 
@@ -106,10 +106,10 @@ video_codec_options=frame-rate=30,i-frame-interval=1 downsize_on_error=false
 ### 4.2 Annex-B、参数集和重建
 
 1. 5.1 原样转发 MediaCodec buffer，帧头给出 AU 边界。仅接受有 `00 00 01` 或 `00 00 00 01` 的 Annex-B，逐包扫描，保留防竞争字节，解析 RBSP 时才去 `03`。验证 NAL 长度、forbidden bit、HEVC 两字节头和 temporal_id_plus1。无起始码时报告格式不支持，不启发式混读长度前缀。
-2. config 和媒体内都提取参数集。H.264 为 SPS 7 / PPS 8 / IDR 5，H.265 为 VPS 32 / SPS 33 / PPS 34 / IDR 19、20。缓存按类型和 ID 索引，验证 slice 引用链、位深、显示裁切与编码尺寸，保护 Exp-Golomb 长度。使用有界解析器，首版只接收逐行 8-bit 4:2:0 SDR。相同参数集去重。同一配置分多包要合并。保留 SEI 与必要非 VCL 数据，不把纯配置当图像。拒绝缺片、空 NAL、超出支持的层或 HDR，错误不穿透 FFI。
+2. config 和媒体内都提取参数集。H.264 为 SPS 7 / PPS 8 / IDR 5，H.265 为 VPS 32 / SPS 33 / PPS 34 / IDR 19、20。每种类型保留一个活动参数集，在 IDR 验证 PPS → SPS → VPS（HEVC）引用链和首个 IDR slice 的 PPS ID、位深、显示裁切与编码尺寸，保护 Exp-Golomb 长度。使用有界解析器，首版只接收逐行 8-bit 4:2:0 SDR。相同参数集去重。同一配置分多包要合并。保留 SEI 与必要非 VCL 数据，不把纯配置当图像。拒绝缺片、空 NAL、超出支持的层或 HDR，错误不穿透 FFI。
 3. `AwaitSession → AwaitConfig → AwaitIDR → Decoding`。首帧和恢复均须完整参数集及真实 IDR，key 标志是提示，单靠它不放行普通 I 帧或 HEVC CRA。首版不解 CRA 前导图像。只产 CRA 或 GOP 过长触发 `VIDEO_NO_IDR`，提示换 H.264 / 1080p。发送顺序按解码顺序，媒体 PTS 减首个有效 PTS，用有符号差，允许 B 帧重排。输出按 PTS 抛弃迟到旧图像，不倒退。Mac 用 `CMTime(value: Δus, timescale: 1000000)`，MF 用 `Δus × 10`。输出驱动时间另取本机单调时钟。
-4. 新 session 即使同尺寸也增 `epoch`、清旧配置、清最新帧并等待新参数。活动参数集改变则保留经验证的新链，增 epoch，立即检查当前包是否可用 IDR。隔离旧回调，停止旧输入，flush / invalidate，重建解码和转换器。允许编码对齐填充，以 clean aperture 为准，尺寸与 session 无法解释地冲突则拒绝。输出画布和设备保持不变。单帧损坏走等待 IDR，连续损坏 3 次或恢复超过 2 s 终止。重复 config、session 或心跳不能重置超时。
-5. Mac 给 `CMVideoFormatDescriptionCreateFromH264ParameterSets` 或 `CMVideoFormatDescriptionCreateFromHEVCParameterSets` 传去起始码的参数集，`nalUnitHeaderLength=4`。每个媒体 NAL 单独写 `u32be(len) + NAL`，去掉已入描述的参数集，拼成一份 AVCC/HVCC 风格 sample，保留多个 slice。保证 `CMBlockBuffer` 拥有数据直到异步解码完成。Windows 保留 Annex-B，按 `packet_merger.c` 思路在关键 AU 前补齐未内联的 SPS/PPS，单个 sample 连同起始码一起送解码器。
+4. 新 session 即使同尺寸也增 `epoch`、清旧配置、清最新帧并等待新参数。活动参数集改变则保留经验证的新链，增 epoch，立即检查当前包是否可用 IDR。隔离旧回调，停止旧输入，flush / invalidate，重建解码和转换器。允许编码对齐填充，以 clean aperture 为准，尺寸与 session 无法解释地冲突则拒绝。输出画布和设备保持不变。结构错误和解码失败立即停止。重建期间超过 2 s 无新画面也终止。重复 config、session 或心跳不能重置超时。
+5. Mac 给 `CMVideoFormatDescriptionCreateFromH264ParameterSets` 或 `CMVideoFormatDescriptionCreateFromHEVCParameterSets` 传去起始码的参数集，`nalUnitHeaderLength=4`。每个媒体 NAL 单独写 `u32be(len) + NAL`，去掉已入描述的参数集，拼成一份 AVCC/HVCC 风格 sample，保留多个 slice。保证 `CMBlockBuffer` 拥有数据直到同步提交完成。Windows 保留 Annex-B，按 `packet_merger.c` 思路在关键 AU 前补齐未内联的 SPS/PPS，单个 sample 连同起始码一起送解码器。
 
 ## 5. 画面、颜色和时钟
 
@@ -121,7 +121,7 @@ video_codec_options=frame-rate=30,i-frame-interval=1 downsize_on_error=false
 
 ### 5.2 色彩契约
 
-以解码输出的实际像素格式、range、矩阵、原色、transfer、可见区域和 chroma siting 为准，缺失项读取 SPS VUI。未标记的 HD SDR 按 BT.709 limited 处理，记录 `color_assumed`。scrcpy 请求 limited 不能代替码流检查。明确标为 601 时按其矩阵转换到 709，矛盾且无法可靠解释则报 `VIDEO_COLOR_UNSUPPORTED`。PQ、HLG、10-bit、BT.2020 首版拒绝，不做静默截断。
+以解码输出的实际像素格式、range、矩阵、原色、transfer、可见区域和 chroma siting 为准，使用系统解码器从码流解析的颜色属性。未标记的 HD SDR 按 BT.709 limited 处理。scrcpy 请求 limited 不能代替码流检查。明确标为 601 时按其矩阵转换到 709，矛盾且无法可靠解释则报 `VIDEO_COLOR_UNSUPPORTED`。PQ、HLG、10-bit、BT.2020 首版拒绝，不做静默截断。
 
 - macOS 区分 `420v` 与 `420f`，保留解码器附件，显式配置目标 709 原色、传递函数和方形像素。VT 按输入矩阵转全范围 BGRA，黑边 `0,0,0,255`，不可再作一次范围扩展。
 - Windows 在两端 media type 写 `MF_MT_YUV_MATRIX`、`MF_MT_VIDEO_PRIMARIES`、`MF_MT_TRANSFER_FUNCTION`、`MF_MT_VIDEO_NOMINAL_RANGE`。目标 709 limited，Y 16–235，UV 16–240，中性 128。Full→limited 只做一次，灰阶参考 `Y'=16+round(219×Y/255)`、`C'=128+round(224×(C-128)/255)` 并夹紧。保守软件路径只接受可证明的 709 NV12，颜色变换无法保证时拒绝。共享内存无色彩标签，消费端需独立验色。
@@ -144,7 +144,7 @@ Windows 上游第 10 次连续读到相同 `read_idx` 时读失败，30 Hz 约 3
 ### 6.1 解码与缩放
 
 1. `VTDecompressionSessionCreate` 传 `kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder`，使用 IOSurface-backed NV12。读取 `kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder` 区分硬解、软件和未知。硬解验收必须设 `RequireHardwareAcceleratedVideoDecoder` 并证实 true。产品默认优先硬解，失败只允许一次明确标记的软件初始化，持续追不上则报性能不足并建议降档。设置支持的低延迟/实时属性，记录返回值。
-2. `CMSampleBufferCreateReady` 封装压缩数据和时间，`VTDecompressionSessionDecodeFrame` 异步提交，限制在途帧（起始 4）。每次提交绑定 `generation/session_id/epoch` 和一次性释放凭据。处理同步回调、提交失败、丢帧、空 image、异步错误各条路径。回调中 retain 借来的图像后只投递最近项，转换在线程自己的 `@autoreleasepool` 中完成。
+2. `CMSampleBufferCreateReady` 封装压缩数据和时间。专属线程用 `VTDecompressionSessionDecodeFrameWithOutputHandler` 同步提交，flags 为 0，一次仅一帧在途，避免异步回调持有 Rust 借用。回调 retain 图像，调用返回后在本线程 `@autoreleasepool` 内转换，释放本地引用。解码错误直接返回，空图像不更新帧龄。
 3. 创建一个可复用 `VTPixelTransferSession`，Fit 设置 `kVTScalingMode_Letterbox`，Fill 对应 `kVTScalingMode_Trim`，指定目标完整 clean aperture、1:1 像素比。`VTPixelTransferSessionTransferImage` 写入 `CVPixelBufferPool` 的 1920×1080 `kCVPixelFormatType_32BGRA`，`kCVPixelBufferIOSurfacePropertiesKey={}`。每次分配用带 threshold 的 API，上限先设 5。池耗尽丢当前输出并计数，禁止无界分配。只在转换成功、尺寸和 IOSurface 校验通过后交换最新帧。
 4. 输出前确保每个可见像素、黑边、alpha 和可共享行 padding 已初始化。新取出的自有表面按实际 bytesPerRow × height 加锁清零，设置不透明黑底，解锁后再交 VT，转换后验证边界。复用前移除陈旧附件，按本帧重设。不得擦写仍被 CMIO、解码器或消费者引用的表面。停止释放引用并 flush 空闲池。系统管理的 IOSurface 不能承诺物理内存安全擦除。
 
@@ -158,7 +158,7 @@ Windows 上游第 10 次连续读到相同 `read_idx` 时读失败，30 Hz 约 3
 
 - 首个有效画面准备好后，`CMIOStreamCopyBufferQueue` 注册移除回调，确认容量，`CMIODeviceStartStream` 成功才标记已启动。单线程检查空位，`CMVideoFormatDescriptionCreateForImageBuffer` 与 `CMSampleBufferCreateForImageBuffer` 包装最新转换帧。每次发布新建 sample，PTS 取 `CMClockGetTime(CMClockGetHostTimeClock())`，duration 按输入帧率，DTS invalid。`CMSimpleQueueEnqueue` 满则释放未提交 sample 并丢此次 tick，不与消费者并行 dequeue。首个成功入队且收到本代 queue altered 才报告视频 Running。持续 500 ms 有待消费帧却无进展报 `VCAM_SINK_STALLED`。
 - `CMSimpleQueue` 本身只存指针，不 retain 元素。按 OBS `plugin-main.mm` 的路径，将成功入队的 sample 的一份 +1 交给 CMIO 消费端，失败仍由生产者释放。创建 sample 后释放本地临时 pixel 引用，最新帧另持有一份。移除回调只递增计数和唤醒，**不解引用或再 release token**。该策略依赖具体 CMIO 消费行为，通用队列头文件不保证最终释放。以真实 Sink 的 sample 失效/释放探针、pixel pool 循环复用、Leaks/Allocations 和启停压力为发布前提。发现线性增长或悬挂必须先核清所有权，禁止靠猜测补 release。
-- 停止时冻结生产并等待在途 publish 退出，尽量等队列排空（≤ 100 ms），仅对本路启动成功的流调用 `CMIODeviceStopStream`。再次 `CMIOStreamCopyBufferQueue(stream, NULL, NULL, &q2)` 注销回调，释放 q2 和原队列各自的 Copy 引用。回调使用进程寿命注册表及不复用的整数 cookie，撤销映射后迟到回调直接返回，等待已进入回调退出。停止后残留样本只在确认消费者已停止且确属本方仍在队列时取回并释放，禁止重复回收已移除 token。失败时隔离句柄并阻止再次启流，记录错误。
+- 停止时冻结生产并等待在途 publish 退出，尽量等队列排空（≤ 100 ms），仅对本路启动成功的流调用 `CMIODeviceStopStream`。再次 `CMIOStreamCopyBufferQueue(stream, NULL, NULL, &q2)` 注销回调，释放 q2 和原队列各自的 Copy 引用。回调使用进程寿命的原子计数器，高 32 位是会话 cookie，低 32 位是移除次数。切代后旧 cookie 的回调不再记账，回调从不访问会话内存。停止不主动 dequeue 或重复回收已移除 token。失败时隔离句柄并阻止再次启流，记录错误。
 - 切代先禁止再提交，`VTDecompressionSessionWaitForAsynchronousFrames` 后 invalidate 并释放 session、format、传输器、最新帧、pool。正常测试 EOS 可先 FinishDelayedFrames。取消时不再推余帧。回调上下文寿命必须覆盖 drain，禁止超时后释放仍在回调中的对象。
 
 ## 7. Windows · Media Foundation 到 DirectShow
@@ -169,8 +169,8 @@ Windows 上游第 10 次连续读到相同 `read_idx` 时读失败，30 Hz 约 3
 2. 创建支持 VIDEO_SUPPORT 的硬件 D3D11 device，启用多线程保护，`MFCreateDXGIDeviceManager` 和 `ResetDevice`。仅对 `MF_SA_D3D11_AWARE` 的 MFT 在协商前发送 `MFT_MESSAGE_SET_D3D_MANAGER`，优先两级共享 manager。`MF_LOW_LATENCY` 尽力启用。识别 `IMFDXGIBuffer`、设备类型和输出存储，UI 显示「MF / D3D11 表面」或「MF / 系统内存」。单凭创建 D3D 设备不能断言硬解，验收用 GPU Video Decode 引擎或 ETW 核实。4K 可能回退软件。
 3. 设置输入 `MFMediaType_Video + MFVideoFormat_H264`，附帧尺寸、帧率、像素比与逐行信息。按 AU 写 `IMFSample` 的有效长度、100 ns 时间、duration、CleanPoint 和首次/重建后的 Discontinuity。枚举输出类型选 NV12，使用真实 stride、coded height、display aperture。支持首个 SPS 后才确定输出。两级都按 `GetOutputStreamInfo` 处理 `PROVIDES_SAMPLES / CAN_PROVIDE_SAMPLES`、cbSize、cbAlignment 和事件释放。
 4. 发送 BEGIN_STREAMING、START_OF_STREAM。`ProcessInput` 若返回 `MF_E_NOTACCEPTING`，先拉输出再重送同一输入。`ProcessOutput` 循环至 `MF_E_TRANSFORM_NEED_MORE_INPUT`，处理多输出。`MF_E_TRANSFORM_STREAM_CHANGE` 重选 NV12 并重建处理器，检查尺寸和 epoch。无进展循环受超时与取消约束。优先同步内置 MFT，不把异步 MFT 套入此循环。
-5. VP 输入 NV12，`IMFVideoProcessorControl` 设置偶数对齐源/目标矩形及黑边，输出为缩放后的 NV12，有旋转时按第 5.1 节所述先缩到反向映射的小图。GPU 路径从正确 subresource 复制到可读 staging 后 Map，按 RowPitch 和实际 texture 高度定位 UV，禁止把对齐行尾写进共享内存。CPU 路径优先 `IMF2DBuffer2::Lock2DSize`，否则按已验证的连续格式读取。分别验证两个平面的起点、容量和步幅，负 stride 先规范化或拒绝。
-6. DXGI 协商失败或设备丢失时，在本代限一次无 manager 重建，回到 IDR。VP 不支持时用双线性或 2×2 area 降采样分别处理 Y 与交错 UV，按第 5 节处理 range、裁剪及旋转，性能不足报错。正常结束通知 END_OF_STREAM、DRAIN 并拉空。取消发 FLUSH，停止向下游发布。END_STREAMING、解绑 manager，释放所有 sample、事件、纹理、MFT，最后配对 `MFShutdown` 和 `CoUninitialize`。
+5. VP 输入 NV12，通过输出媒体类型指定偶数对齐的 Fit 有效图像大小，按第 5.1 节反向映射，再由 Rust 写入黑底和旋转。优先用 `IMF2DBuffer::ContiguousCopyTo` 将纹理或二维缓冲规范化到连续内存，避免把 GPU RowPitch 当成紧凑宽度。否则读 `ConvertToContiguousBuffer`，按 `MF_MT_DEFAULT_STRIDE` 和编码高度定位 UV，校验两平面容量。超出步幅范围或负 stride 拒绝处理。
+6. DXGI 协商失败或设备丢失时，在本代限一次无 manager 重建，回到 IDR。VP 不支持时用双线性或 2×2 area 降采样分别处理 Y 与交错 UV，按第 5 节处理 range、裁剪及旋转，性能不足报错。实时流遇 EOF 按断线处理，不发布迟到帧。退出发 FLUSH，停止向下游发布。END_STREAMING、解绑 manager，释放所有 sample、事件、纹理、MFT，最后配对 `MFShutdown` 和 `CoUninitialize`。
 
 ### 7.2 驱动安装与协商
 
@@ -211,7 +211,7 @@ mapping    = 96 + 3×stride                           = 9,331,392
 
 ### 8.1 状态机与取消
 
-`state.rs` 当前在同一个 worker 中先同步开音频再开视频，`Snapshot::started` 用 OBS 源尺寸决定人工确认。v2 保留单一状态所有者和 `Job::Change`，将慢启动移至两个独立任务，不让一个启动阻塞另一个的失败通知或停止命令。CPAL Stream 如不可 Send，留在创建它的音频线程，manager 只持有控制和 join 句柄。
+v1 的 `state.rs` 在同一个 worker 中先同步开音频再开视频，`Snapshot::started` 用 OBS 源尺寸决定人工确认。v2 保留单一状态所有者和 `Job::Change`，将慢启动移至两个独立任务，不让一个启动阻塞另一个的失败通知或停止命令。CPAL Stream 如不可 Send，留在创建它的音频线程，manager 只持有控制和 join 句柄。
 
 | 事件 | 对外状态与操作 |
 |---|---|
@@ -247,7 +247,7 @@ mapping    = 96 + 3×stride                           = 9,331,392
 
 ## 9. 无手机验证与发布门槛
 
-所有命令均为实现后的验收计划。本次未运行。测试入口必须直接构造 `Demuxer / Decoder / Sink`，禁止调用 `SessionManager::init`（它会启动设备轮询）、`device::list`、真实 `adb` 或启动 Tauri 应用。测试使用临时目录和内存输入，命令启动器默认拒绝外部进程，生成器只允许指定 ffmpeg。不得执行笼统的 `--ignored` 真机测试。
+本节为分层验收计划。2.0.0 已在本机执行默认测试、双编码内存与真实 Sink 两项精确合成测试、20 次快速启停及模拟 IPC。两种编码各 180 帧，强制硬解为真，CMIO 每路入队、移除、释放均为 180 次，队列满和停止错误均为 0。正常释放不会触发 `CMSampleBufferSetInvalidateCallback`，本机 invalidated 为 0，另以不传播的附件对象 `dealloc` 统计释放。此结果限于测试路径。Windows 目标仅完成视频模块交叉类型检查，真机与会议应用端到端、长时和额外故障注入均待单独验证。测试入口必须直接构造 `Demuxer / Decoder / Sink`，禁止调用 `SessionManager::init`（它会启动设备轮询）、`device::list`、真实 `adb` 或启动 Tauri 应用。测试使用临时目录和内存输入，命令启动器默认拒绝外部进程，生成器只允许指定 ffmpeg。不得执行笼统的 `--ignored` 真机测试。
 
 ### 9.1 可重复的 4K 夹具
 
